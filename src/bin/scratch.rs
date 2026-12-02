@@ -78,7 +78,9 @@ fn save(
     fs::create_dir_all(prefix).unwrap();
     ir.save_json(prefix.join("splats.json")).unwrap();
     let mut learner =
-        Learner::new(gpu.clone(), reference, Default::default(), ir);
+        Learner::new(gpu.clone(), reference, Default::default());
+    learner.set_background(ir.background);
+    let _ = learner.set_splats(&ir.splats);
 
     let render = learner.render();
     DynamicImage::ImageRgba32F(render)
@@ -101,8 +103,9 @@ fn run(
     redistribute: Option<u32>,
     lr: f32,
 ) -> Ir {
-    let mut learner =
-        Learner::new(gpu, reference, Default::default(), ir);
+    let mut learner = Learner::new(gpu, reference, Default::default());
+    learner.set_background(ir.background);
+    let _ = learner.set_splats(&ir.splats);
     learner.run(scheduler::default(iters, lr, None, redistribute, 1));
     let mut ir = ir.clone();
     ir.splats = learner.read_splats();

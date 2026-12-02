@@ -21,7 +21,7 @@ fn splats_cache_fill(
     @builtin(num_workgroups) wg_num: vec3u,
 ) {
     let idx = id.x + id.y * WG_SIZE * wg_num.x;
-    if idx >= info.splats_length {
+    if idx >= info.splats_count {
         return;
     }
 

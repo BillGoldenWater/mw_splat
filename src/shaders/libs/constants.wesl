@@ -17,8 +17,5 @@ const BWD_WG_LEN = BWD_WG_SIZE * BWD_WG_SIZE;
 const GRAD_COPIES: u32 = package::_constants::GRAD_COPIES;
 const GRAD_SCALE: f32 = package::_constants::GRAD_SCALE;
 
-// redistribute pass
-const INVERSE_CDF_SIZE: u32 = package::_constants::INVERSE_CDF_SIZE;
-
-const LOGIT_EPS: f32 = 1e-4;
+const PARAM_EPS: f32 = 1e-4;
 const EXTENDED_REACH: f32 = 0.125;

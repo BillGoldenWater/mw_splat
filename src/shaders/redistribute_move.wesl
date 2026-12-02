@@ -4,59 +4,91 @@
  * SPDX-License-Identifier: MPL-2.0
  */
 
-import package::libs::types::{Info, Splat};
-import package::libs::redistribute::{RedistributeState, SamplingCell, redistribute_hash};
-import package::libs::constants::{INVERSE_CDF_SIZE, WG_SIZE};
+import package::libs::types::{Info, Splat, SplatRaw};
+import package::libs::redistribute::{hash, level_block_size, level_dims, level_info, levels_count};
+import package::libs::constants::WG_SIZE;
 
 @group(0) @binding(0)
 var<storage, read> info: Info;
 @group(0) @binding(1)
-var<storage, read> reference: array<vec4f>;
+var reference: texture_2d<f32>;
 
 @group(1) @binding(0)
 var<storage, read_write> splats: array<Splat>;
 
 @group(2) @binding(0)
-var<storage, read> sampling_cells: array<SamplingCell>;
+var<storage, read> min_pyramid: array<f32>;
 @group(2) @binding(1)
-var<storage, read> state: RedistributeState;
+var<storage, read_write> splat_moved: array<u32>;
 @group(2) @binding(2)
-var<storage, read> inverse_cdf: array<u32>;
+var<storage, read_write> chunk_base: array<atomic<u32>>;
 
 @group(3) @binding(0)
-var<storage, read_write> moment1: array<Splat>;
+var<storage, read_write> moment1: array<SplatRaw>;
 @group(3) @binding(1)
-var<storage, read_write> moment2: array<Splat>;
+var<storage, read_write> moment2: array<SplatRaw>;
+
+@group(4) @binding(2)
+var loss_agg: texture_2d<f32>;
 
 struct Imm {
-    grid_dims: vec2u,
-    cell_size: u32,
-    splat_size: f32,
     seed: u32,
 }
 var<immediate> imm: Imm;
 
-const SPAN_MIN: f32 = 0.5;
-const SPAN_MAX: f32 = 1.5;
-const MIN_VISIBLE_ALPHA: f32 = 0.01;
-const MIN_BACKGROUND_ALPHA: f32 = 0.05;
-const MOVED_ORDER_BASE: u32 = 1u << 31u;
+const DONOR_MARGIN: f32 = 0.08;
+const MOVE_RATE: f32 = 0.1;
+const LOSS_BLOCK_LEVEL: u32 = 3u;
 
-fn hot_pixel_pos(hot_px_idx: u32) -> vec2f {
-    return vec2f(vec2u(hot_px_idx % info.canvas.stride, hot_px_idx / info.canvas.stride)) + 0.5;
+fn block_loss(pos: vec2f) -> f32 {
+    let grid = level_info(info.canvas.dims, LOSS_BLOCK_LEVEL);
+    let block = level_block_size(LOSS_BLOCK_LEVEL);
+    let node = min(vec2u(pos) / block, grid.dims - 1u);
+    let area = min(vec2u(block), info.canvas.dims - node * block);
+    return min_pyramid[grid.offset + node.y * grid.dims.x + node.x] / f32(area.x * area.y);
 }
 
-fn coverage(splat: Splat) -> f32 {
-    let sample_pos = vec2u(clamp(splat.pos, vec2f(0.5), vec2f(info.canvas.dims) - 0.5));
-    let extent = sqrt(splat.size.x * splat.scale.x * splat.size.y * splat.scale.y);
-    let spans_sample = smoothstep(SPAN_MIN, SPAN_MAX, extent);
-    let visible = smoothstep(0.0, MIN_VISIBLE_ALPHA, splat.color.w);
-    let has_background = smoothstep(
-            0.0,
-            MIN_BACKGROUND_ALPHA,
-            reference[sample_pos.y * info.canvas.stride + sample_pos.x].a,
-        );
-    return spans_sample * visible * has_background;
+fn draws_nothing(splat: Splat) -> bool {
+    let sample_pos = vec2u(clamp(splat.pos, vec2f(0.5), info.canvas.dimsf - 0.5));
+    return splat.color.w <= 0.0 || textureLoad(reference, sample_pos, 0).a <= 0.0;
+}
+
+fn sample_destination(rand: f32, total_loss: f32) -> vec2f {
+    var remaining_loss = rand * total_loss;
+    var node = vec2u(0u);
+    var offset = arrayLength(&min_pyramid) - 1u;
+
+    for(var level = levels_count(info.canvas.dims); level > 0u; level--) {
+        let child_level = level - 1u;
+        let child_dims = level_dims(info.canvas.dims, child_level);
+        let child_offset = offset - child_dims.x * child_dims.y;
+        let child_base = node * 4u;
+
+        var picked = child_base;
+        for(var sub_idx = 0u; sub_idx < 16u; sub_idx++) {
+            let child = child_base + vec2u(sub_idx % 4, sub_idx / 4);
+            if any(child >= child_dims) {
+                continue;
+            }
+
+            var sub_loss_min = textureLoad(loss_agg, child, 0).x;
+            if child_level > 0u {
+                sub_loss_min = min_pyramid[child_offset + child.y * child_dims.x + child.x];
+            }
+
+            if remaining_loss < sub_loss_min {
+                picked = child;
+                break;
+            }
+
+            remaining_loss -= sub_loss_min;
+        }
+
+        node = picked;
+        offset = child_offset;
+    }
+
+    return vec2f(node) + 0.5;
 }
 
 @compute @workgroup_size(WG_SIZE)
@@ -65,50 +97,50 @@ fn redistribute_move(
     @builtin(num_workgroups) wg_num: vec3u,
 ) {
     let splat_idx = id.x + id.y * WG_SIZE * wg_num.x;
-    if splat_idx >= info.splats_length {
+    if splat_idx >= info.splats_count {
         return;
     }
+
+    let total_loss = min_pyramid[arrayLength(&min_pyramid) - 1u];
+    if total_loss <= 0.0 {
+        splat_moved[splat_idx] = 0u;
+        return;
+    }
+    let mean_loss = total_loss / (info.canvas.dimsf.x * info.canvas.dimsf.y);
 
     let splat = &splats[splat_idx];
+    let own_loss = block_loss(splat.pos);
+    let redundancy = max(1.0 - own_loss / mean_loss * (1.0 + DONOR_MARGIN), 0.0);
+    let dead = draws_nothing(*splat);
 
-    let uncovered = 1.0 - coverage(*splat);
-    let low_coverage = redistribute_hash(splat_idx, 7u) < uncovered;
-
-    var should_move = low_coverage;
+    let is_donor = hash(splat_idx, imm.seed) < redundancy * redundancy * MOVE_RATE;
+    let should_move = dead || is_donor;
     if !should_move {
-        let cell_coord = vec2i(splat.pos / f32(imm.cell_size));
-        let cell_idx = u32(cell_coord.x) + u32(cell_coord.y) * imm.grid_dims.x;
-        let cell_peak = sampling_cells[cell_idx].peak;
-        let below_boundary = cell_peak < state.boundary_lo;
-        let boundary_donor = cell_peak < state.boundary_hi
-            && redistribute_hash(splat_idx, imm.seed) < state.boundary_frac;
-        should_move = below_boundary || boundary_donor;
-    }
-    if !should_move {
-        splat.order = splat_idx;
+        splat_moved[splat_idx] = 0u;
         return;
     }
 
-    let cdf_rand = redistribute_hash(splat_idx, 101u);
-    let cdf_slot = min(u32(cdf_rand * f32(INVERSE_CDF_SIZE - 1u)), INVERSE_CDF_SIZE - 1u);
-    let target_cell = inverse_cdf[cdf_slot];
-    let jitter_offset =
-        vec2f(redistribute_hash(splat_idx, 131u), redistribute_hash(splat_idx, 137u)) - vec2f(0.5);
-    let target_hot_px = sampling_cells[target_cell].hot_px_idx;
-    var destination = hot_pixel_pos(target_hot_px) + jitter_offset * f32(imm.cell_size);
-    destination = clamp(destination, vec2f(0.5), vec2f(info.canvas.dims) - 0.5);
+    let destination = sample_destination(hash(splat_idx, imm.seed + 101u), total_loss);
+    let destination_loss = block_loss(destination);
+    if destination_loss <= own_loss && !dead {
+        splat_moved[splat_idx] = 0u;
+        return;
+    }
 
-    let dest_px = u32(destination.y) * info.canvas.stride + u32(destination.x);
-    let target_color = reference[dest_px];
+    let loss_mass = total_loss / f32(info.splats_count);
+    let extent = min(sqrt(loss_mass / max(destination_loss, 1e-30)), length(info.canvas.dimsf));
+    let size = 2.0 * info.canvas.ramp_cap;
 
-    let moved_extent = imm.splat_size;
-    let moved_size = max(moved_extent, 2.0 * info.canvas.ramp_cap);
     splat.pos = destination;
-    splat.size = vec2f(moved_size);
-    splat.color = target_color;
-    splat.scale = vec2f(moved_extent / moved_size);
+    splat.color = textureLoad(reference, vec2u(destination), 0);
     splat.rot = 0.0;
-    splat.order = MOVED_ORDER_BASE + splat_idx;
-    moment1[splat_idx] = Splat();
-    moment2[splat_idx] = Splat();
+    splat.size = vec2f(size);
+    splat.scale = vec2f(extent / size);
+
+    splat_moved[splat_idx] = 1u;
+
+    atomicAdd(&chunk_base[splat_idx / WG_SIZE], 1u);
+
+    moment1[splat_idx] = SplatRaw();
+    moment2[splat_idx] = SplatRaw();
 }

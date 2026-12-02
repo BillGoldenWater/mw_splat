@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use glam::{UVec2, Vec2, Vec4};
+use glam::{DVec4, UVec2, Vec2, Vec4};
 use image::{ImageBuffer, Rgba};
 use petgraph::unionfind::UnionFind;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -17,7 +17,6 @@ const MS_EPS: f32 = 0.01;
 const MS_MAX_ITERS: usize = 64;
 const MS_MAX_SAMPLES: usize = 4096;
 
-const FEATHER: f32 = 0.5;
 const CANDIDATES: usize = 24;
 const NO_GEN_ALPHA: f32 = 0.01;
 
@@ -28,33 +27,12 @@ pub fn init(
 ) -> Ir {
     let dims = UVec2::from(input.dimensions());
     let canvasf = dims.as_vec2();
-    let size = (canvasf.x * canvasf.y / n.max(1) as f32).sqrt().max(1.0);
-    let size_min = 2.0 * RFE_RAMP_CAP * canvasf.y / REF_HEIGHT;
-    let splat_size = size.max(size_min);
-    let splat_scale = size / splat_size;
 
     tracing::debug!("background");
     let background = background_color(input);
 
     tracing::debug!("blue noise");
-    let no_gen = no_gen_mask(input);
-    let points = blue_noise(dims, &no_gen, n, seed);
-    tracing::debug!(count = points.len(), "sampled splats");
-
-    let splats = points
-        .iter()
-        .map(|&p| {
-            let color =
-                feather_mean(input, p.x, p.y, size * 0.5, FEATHER);
-            Splat {
-                pos: Vec2::new(p.x, canvasf.y - p.y) / canvasf,
-                size: Vec2::splat(splat_size) / canvasf,
-                rot: 0.0,
-                color,
-                scale: Vec2::splat(splat_scale),
-            }
-        })
-        .collect();
+    let splats = splats(input, n, seed);
 
     Ir {
         aspect_ratio: canvasf.x / canvasf.y,
@@ -63,22 +41,55 @@ pub fn init(
     }
 }
 
+pub fn splats(
+    input: &ImageBuffer<Rgba<f32>, Vec<f32>>,
+    n: usize,
+    seed: u64,
+) -> Box<[Splat]> {
+    let dims = UVec2::from(input.dimensions());
+
+    let canvasf = dims.as_vec2();
+    let size = 2.0 * RFE_RAMP_CAP * canvasf.y / REF_HEIGHT / canvasf;
+
+    let extent =
+        (canvasf.x * canvasf.y / n.max(1) as f32).sqrt().max(1.0)
+            / canvasf;
+    let scale = extent / size;
+    let half_extent = size * canvasf * scale * 0.5;
+
+    let no_gen = no_gen_mask(input);
+    let points = blue_noise(dims, &no_gen, n, seed);
+    tracing::debug!(count = points.len(), "sampled splats");
+
+    points
+        .iter()
+        .map(|&p| {
+            let color = kernel_mean(input, p, half_extent);
+            Splat {
+                pos: Vec2::new(p.x, canvasf.y - p.y) / canvasf,
+                size,
+                rot: 0.0,
+                color,
+                scale,
+            }
+        })
+        .collect()
+}
+
 pub fn background_color(
     image: &ImageBuffer<Rgba<f32>, Vec<f32>>,
 ) -> Vec4 {
     if image.pixels().any(|p| p.0[3] < 1.0) {
         return Vec4::ZERO;
     }
-    let mean = mean_shift_background(image);
-    Vec4::new(mean[0], mean[1], mean[2], 1.0)
+    let mode = background_mode(image);
+    Vec4::new(mode[0], mode[1], mode[2], 1.0)
 }
 
-fn mean_shift_background(
-    image: &ImageBuffer<Rgba<f32>, Vec<f32>>,
-) -> [f32; 3] {
+fn background_mode(image: &ImageBuffer<Rgba<f32>, Vec<f32>>) -> [f32; 3] {
     let samples = sample_colors(image, MS_MAX_SAMPLES);
     let modes = mean_shift(&samples);
-    largest_cluster_mean(&samples, &modes)
+    largest_cluster_mode(&modes)
 }
 
 fn sample_colors(
@@ -150,10 +161,7 @@ fn mean_shift(samples: &[[f32; 3]]) -> Vec<[f32; 3]> {
         .collect()
 }
 
-fn largest_cluster_mean(
-    samples: &[[f32; 3]],
-    modes: &[[f32; 3]],
-) -> [f32; 3] {
+fn largest_cluster_mode(modes: &[[f32; 3]]) -> [f32; 3] {
     let n = modes.len();
     let merge = MS_BANDWIDTH * 0.5;
     let inv = 1.0 / merge.max(1e-4);
@@ -192,17 +200,31 @@ fn largest_cluster_mean(
     for i in 0..n {
         if roots[i] == root {
             for c in 0..3 {
-                acc[c] += samples[i][c] as f64;
+                acc[c] += modes[i][c] as f64;
             }
             count += 1;
         }
     }
     let inv = 1.0 / count.max(1) as f64;
-    [
+    let centroid = [
         (acc[0] * inv) as f32,
         (acc[1] * inv) as f32,
         (acc[2] * inv) as f32,
-    ]
+    ];
+
+    let mut best = 0usize;
+    let mut best_dist = f32::INFINITY;
+    for i in 0..n {
+        if roots[i] != root {
+            continue;
+        }
+        let dist = dist2(modes[i], centroid);
+        if dist < best_dist {
+            best = i;
+            best_dist = dist;
+        }
+    }
+    modes[best]
 }
 
 fn cell(c: [f32; 3], inv: f32, g: usize) -> (usize, usize, usize) {
@@ -288,52 +310,48 @@ fn blue_noise(
     points
 }
 
-fn feather_mean(
+fn kernel_mean(
     image: &ImageBuffer<Rgba<f32>, Vec<f32>>,
-    cx: f32,
-    cy: f32,
-    hs: f32,
-    feather: f32,
+    center: Vec2,
+    half_extent: Vec2,
 ) -> Vec4 {
-    let ramp = (2.0 * feather * hs).max(1e-9);
-    let rad = hs.ceil() as isize;
-    let (w, h) = (image.width() as isize, image.height() as isize);
-    let (cx_i, cy_i) = (cx.round() as isize, cy.round() as isize);
-    let x0 = (cx_i - rad).max(0) as usize;
-    let x1 = (cx_i + rad + 1).min(w) as usize;
-    let y0 = (cy_i - rad).max(0) as usize;
-    let y1 = (cy_i + rad + 1).min(h) as usize;
-    let mut acc = [0.0f64; 4];
-    let mut wsum = 0.0f64;
-    for py in y0..y1 {
-        for px in x0..x1 {
-            let dx = px as f32 + 0.5 - cx;
-            let dy = py as f32 + 0.5 - cy;
-            let tent = smoothstep((hs - dx.abs()) / ramp)
-                * smoothstep((hs - dy.abs()) / ramp);
-            if tent <= 0.0 {
+    let dims = UVec2::from(image.dimensions()).as_vec2();
+
+    let start = (center - half_extent)
+        .floor()
+        .clamp(Vec2::ZERO, dims)
+        .as_uvec2();
+    let end = (center + half_extent)
+        .ceil()
+        .clamp(Vec2::ZERO, dims)
+        .as_uvec2();
+
+    let mut acc = DVec4::ZERO;
+    let mut weight_sum = 0.0f64;
+    for y in start.y..end.y {
+        for x in start.x..end.x {
+            let offset = UVec2::new(x, y).as_vec2() + 0.5 - center;
+            let weight =
+                profile(1.0 - (offset / half_extent).length()) as f64;
+            if weight <= 0.0 {
                 continue;
             }
-            let p = image.get_pixel(px as u32, py as u32).0;
-            for k in 0..4 {
-                acc[k] += tent as f64 * p[k] as f64;
-            }
-            wsum += tent as f64;
+
+            let pixel = Vec4::from(image.get_pixel(x, y).0);
+            acc += weight * pixel.as_dvec4();
+            weight_sum += weight;
         }
     }
-    if wsum <= 1e-12 {
+
+    if weight_sum <= f32::EPSILON as f64 {
         return Vec4::ZERO;
     }
-    let inv = 1.0 / wsum;
-    Vec4::new(
-        (acc[0] * inv) as f32,
-        (acc[1] * inv) as f32,
-        (acc[2] * inv) as f32,
-        (acc[3] * inv) as f32,
-    )
+
+    let inv = 1.0 / weight_sum;
+    (acc * inv).as_vec4()
 }
 
-fn smoothstep(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+fn profile(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    u * (0.5 + u * (1.5 - u))
 }

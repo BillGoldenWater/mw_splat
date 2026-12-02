@@ -5,12 +5,12 @@
 use std::{ops::Range, path::Path};
 
 use anyhow::{Context as _, Result};
-use image::{ImageBuffer, Luma, Rgba};
+use image::{ImageBuffer, Rgba};
 use tracing_subscriber::EnvFilter;
 
-use crate::constants::LOSS_WEIGHT_GAMMA;
-
+pub mod glam_ext;
 pub mod image_ext;
+pub mod rfd_ext;
 
 pub fn init_env() {
     dotenvy::dotenv().ok();
@@ -30,18 +30,6 @@ pub fn load_premultiplied(
         p.0[1] *= p.0[3];
         p.0[2] *= p.0[3];
     });
-    Ok(image)
-}
-
-pub fn load_loss_weights(
-    path: &Path,
-) -> Result<ImageBuffer<Luma<f32>, Vec<f32>>> {
-    let mut image = image::open(path)
-        .with_context(|| format!("failed to load {}", path.display()))?
-        .to_luma32f();
-    image
-        .pixels_mut()
-        .for_each(|p| p.0[0] = p.0[0].powf(LOSS_WEIGHT_GAMMA));
     Ok(image)
 }
 

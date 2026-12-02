@@ -12,14 +12,13 @@ use bytemuck::bytes_of;
 use glam::{UVec2, UVec3, UVec4, Vec4};
 use image::{ImageBuffer, Luma, Rgba};
 use wgpu::{
-    ColorTargetState, ColorWrites, CommandBuffer, CommandEncoder,
+    Color, ColorTargetState, ColorWrites, CommandBuffer, CommandEncoder,
     CommandEncoderDescriptor, ComputePassDescriptor, FragmentState,
     LoadOp, MultisampleState, Operations, Origin3d, PollType,
     RenderPassColorAttachment, RenderPassDescriptor,
-    RenderPipelineDescriptor, SubmissionIndex, TexelCopyBufferInfo,
-    TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
-    TextureViewDescriptor, VertexState,
+    RenderPipelineDescriptor, SubmissionIndex, TexelCopyTextureInfo,
+    Texture, TextureAspect, TextureDescriptor, TextureDimension,
+    TextureFormat, TextureUsages, TextureViewDescriptor, VertexState,
 };
 
 pub use self::gpu_types::Lr;
@@ -28,36 +27,39 @@ use crate::{
         GPU_MAX_IN_FLIGHT, REF_HEIGHT, RFE_RAMP_CAP, TILE_SIZE, WG_SIZE,
         WG_SIZE_2D,
     },
-    gpu::{BufferReader, GpuContext, GpuLayout, Profiling},
-    ir::{Ir, Splat},
+    gpu::{
+        BufferReader, CommandEncoderExt, GpuContext, GpuLayout,
+        Profiling, ProfilingExt,
+    },
+    ir::Splat,
     learn::{
         bind_groups::BindGroups,
         buffers::Buffers,
         gpu_types::{
-            BinOverflow, ImmAdam, ImmBinAlloc, ImmRedistributeCells,
-            ImmRedistributeMove, ImmRedistributeSelect,
-            ImmRedistributeSort, STRIDE_SAMPLING_CELL, Timestamps,
+            BinOverflow, ImmAdam, ImmBinAlloc, ImmRedistributeBuild,
+            ImmRedistributeMove, LearnTimestamps, RedistributeTimestamps,
         },
         pipelines::Pipelines,
         scheduler::{RedistributeStep, Scheduler},
     },
     learn_dispatch, learn_write_ts,
-    utils::image_ext::ImageBufferExt as _,
+    utils::{glam_ext::UVec2Ext as _, image_ext::ImageBufferExt as _},
 };
 
 mod bind_groups;
-mod buffers;
-mod gpu_types;
+pub mod buffers;
+pub mod gpu_types;
 mod pipelines;
+mod redistribute;
 pub mod scheduler;
+pub mod ui;
 
 pub struct Learner {
     pub gpu: GpuContext,
-    pub config: Config,
 
     pub info: gpu_types::Info,
-    pub splat_count: u32,
     pub splat_capacity: u32,
+    pub blur_map_changed: bool,
 
     pub pipelines: Pipelines,
 
@@ -66,189 +68,76 @@ pub struct Learner {
 
     pub bin_overflow_reader: BufferReader<BinOverflow, ()>,
 
-    pub profiling: Option<Profiling<Timestamps, u32>>,
+    pub learn_profiling: Option<Profiling<LearnTimestamps, u32>>,
+    pub redistribute_profiling:
+        Option<Profiling<RedistributeTimestamps, u32>>,
 }
 
 impl Learner {
     pub fn new(
         gpu: GpuContext,
         reference: &ImageBuffer<Rgba<f32>, Vec<f32>>,
-        config: Config,
-        ir: &Ir,
+        lr: Lr,
     ) -> Self {
         let canvas = UVec2::from(reference.dimensions());
-        let splat_count = ir.splats.len() as u64;
-        let splat_capacity = splat_count.max(1);
+        let splat_capacity = 1;
+
+        let canvas_info = gpu_types::Canvas {
+            dims: canvas,
+            dimsf: canvas.as_vec2(),
+            ramp_cap: RFE_RAMP_CAP * canvas.y as f32 / REF_HEIGHT,
+            _pad: Default::default(),
+            background: Vec4::ZERO,
+        };
 
         let info = gpu_types::Info {
-            canvas: gpu_types::Canvas {
-                dims: canvas,
-                dimsf: canvas.as_vec2(),
-                stride: canvas.x.next_multiple_of(
-                    wgpu::COPY_BYTES_PER_ROW_ALIGNMENT.max(64)
-                        / f32::STRIDE as u32,
-                ),
-                ramp_cap: RFE_RAMP_CAP * canvas.y as f32 / REF_HEIGHT,
-                _pad: Default::default(),
-                background: ir.background,
-            },
-            tile_dims: canvas.map(|it| it.div_ceil(TILE_SIZE)),
-            lr: config.lr,
-            splats_length: u32::try_from(splat_count).unwrap(),
+            canvas: canvas_info,
+            tile_dims: canvas.div_ceil(TILE_SIZE),
+            lr,
+            splats_count: 0,
             _pad: Default::default(),
         };
 
         let pipelines = Pipelines::new(&gpu);
-        let buffers = Buffers::new(&gpu, &info, splat_capacity, 1 << 18);
+        let buffers =
+            Buffers::new(&gpu, &info, splat_capacity.into(), 1 << 18);
         let bind_groups = BindGroups::new(&gpu, &pipelines, &buffers);
 
-        // reference
-        gpu.buffer_write_image(
+        gpu.texture_write_image(
             reference,
-            &buffers.reference,
-            info.canvas.stride as _,
+            &buffers.preprocess_reference_original,
             true,
         );
-
-        // splats
-        {
-            let size = buffers.splat.splats.size().try_into().unwrap();
-            let mut write_view = gpu
-                .write_buffer_with(&buffers.splat.splats, 0, size)
-                .unwrap();
-
-            let splat_stride = gpu_types::Splat::STRIDE as usize;
-            let splat_size = gpu_types::Splat::SIZE as usize;
-            for (idx, splat) in ir.splats.iter().enumerate() {
-                let mut splat = gpu_types::Splat::from(splat);
-                splat.pos *= info.canvas.dimsf;
-                splat.size *= info.canvas.dimsf;
-                let tgt_base = splat_stride * idx;
-                let tgt_range = tgt_base..tgt_base + splat_size;
-                let mut tgt = write_view.slice(tgt_range);
-                tgt.copy_from_slice(bytes_of(&splat));
-            }
-        }
 
         let bin_overflow_reader =
             gpu.buffer_reader(buffers.bin_overflow.clone());
 
-        let profiling = Profiling::new(&gpu);
+        let learn_profiling = Profiling::new(&gpu);
+        let redistribute_profiling = Profiling::new(&gpu);
 
-        let splat_count = u32::try_from(splat_count).unwrap();
-        let splat_capacity = u32::try_from(splat_capacity).unwrap();
         let this = Self {
             gpu,
-            config,
             info,
-            splat_count,
             splat_capacity,
+            blur_map_changed: true,
             pipelines,
             buffers,
             bind_groups,
             bin_overflow_reader,
-            profiling,
+            learn_profiling,
+            redistribute_profiling,
         };
 
         this.sync_info();
         this.reset_overflow();
-
-        let ones = ImageBuffer::from_pixel(
-            this.info.canvas.dims.x,
-            this.info.canvas.dims.y,
-            Luma([1.0]),
-        );
-        this.set_loss_weights(&ones);
+        this.clear_loss_agg();
 
         this
     }
+}
 
-    pub fn loss_weights_buffer(&self) -> &wgpu::Buffer {
-        &self.buffers.loss_weights
-    }
-
-    pub fn set_loss_weights(
-        &self,
-        weights: &ImageBuffer<Luma<f32>, Vec<f32>>,
-    ) {
-        let dims = self.info.canvas.dims;
-        assert_eq!(
-            weights.dimensions(),
-            (dims.x, dims.y),
-            "loss weights must match the canvas size",
-        );
-
-        self.gpu.buffer_write_image(
-            weights,
-            &self.buffers.loss_weights,
-            self.info.canvas.stride as _,
-            true,
-        );
-    }
-
-    pub fn sync_info(&self) {
-        self.gpu.write_buffer(
-            &self.buffers.info,
-            0,
-            bytes_of(&self.info),
-        );
-    }
-
-    pub fn reset_overflow(&self) {
-        let splats_wg = self.splat_wg_num(WG_SIZE);
-        let bin_fill_wg = self.splat_wg_num(1);
-        let bin_num = self.info.tile_dims.element_product();
-        let bin_sort_wg = self.spread_workgroup_to_x_y(bin_num);
-
-        let canvas_wg = self
-            .info
-            .canvas
-            .dims
-            .map(|it| it.div_ceil(WG_SIZE_2D))
-            .extend(1)
-            .extend(0);
-        let backward_wg = self.info.tile_dims.extend(1).extend(0);
-
-        let bin_overflow = BinOverflow {
-            overflow: 0,
-            iter_num: 0,
-            _pad: Default::default(),
-            i_bin_fill: bin_fill_wg,
-            i_bin_sort: bin_sort_wg,
-            i_splats_cache_fill: splats_wg,
-            i_render: canvas_wg,
-            i_learn_backward: backward_wg,
-            i_learn_adam: splats_wg,
-        };
-
-        self.gpu.write_buffer(
-            &self.buffers.bin_overflow,
-            0,
-            bytes_of(&bin_overflow),
-        );
-    }
-
-    pub fn spread_workgroup_to_x_y(&self, num: u32) -> UVec4 {
-        let limit = self
-            .gpu
-            .device()
-            .limits()
-            .max_compute_workgroups_per_dimension;
-        if num > limit {
-            let y = num.div_ceil(limit);
-            let x = num.div_ceil(y);
-            UVec4::new(x, y, 1, 0)
-        } else {
-            UVec4::new(num, 1, 1, 0)
-        }
-    }
-
-    pub fn splat_wg_num(&self, splats_per_wg: u32) -> UVec4 {
-        self.spread_workgroup_to_x_y(
-            self.splat_count.div_ceil(splats_per_wg).max(1),
-        )
-    }
-
+/// run
+impl Learner {
     pub fn run(&mut self, scheduler: impl Scheduler) {
         let mut iter_num = 0;
         let mut pending = VecDeque::<SubmissionIndex>::new();
@@ -263,7 +152,7 @@ impl Learner {
                         && it.overflow > 0
                     {
                         iter_num = it.iter_num;
-                        self.grow_bin_data();
+                        let _ = self.grow_bin_data();
                         continue;
                     }
                 };
@@ -274,14 +163,17 @@ impl Learner {
                 && it.overflow > 0
             {
                 iter_num = it.iter_num;
-                self.grow_bin_data();
+                let _ = self.grow_bin_data();
             }
-            if let Some((timestamps, iter_num)) = self
-                .profiling
-                .as_mut()
-                .and_then(|profiling| profiling.try_read())
+            if let Some((timestamps, iter_num)) =
+                self.learn_profiling.try_read()
             {
-                timestamps.log(&self.gpu, iter_num);
+                timestamps.normalized(&self.gpu).log(iter_num);
+            }
+            if let Some((timestamps, iter_num)) =
+                self.redistribute_profiling.try_read()
+            {
+                timestamps.normalized(&self.gpu).log(iter_num);
             }
 
             let Some(schedule) = scheduler.step(self, iter_num) else {
@@ -302,7 +194,7 @@ impl Learner {
                 ensure_no_overflow!();
                 pending.clear();
 
-                self.run_redistribute(redistribute);
+                let _ = self.run_redistribute(redistribute, iter_num);
             }
 
             if pending.len() >= GPU_MAX_IN_FLIGHT {
@@ -322,56 +214,9 @@ impl Learner {
         }
     }
 
-    pub fn step(
-        &mut self,
-        iter_num: u32,
-        lr_scale: f32,
-    ) -> CommandBuffer {
-        let mut encoder = self.gpu.device().create_command_encoder(
-            &CommandEncoderDescriptor {
-                label: Some("step encoders;"),
-            },
-        );
-
-        self.step_render(&mut encoder, iter_num);
-
-        encoder.clear_buffer(&self.buffers.splat.gradients, 0, None);
-
-        let mut pass =
-            encoder.begin_compute_pass(&ComputePassDescriptor {
-                label: Some("step compute pass"),
-                timestamp_writes: None,
-            });
-
-        learn_dispatch! {
-            pass, self;
-            learn_backward@i(i_learn_backward): {
-                0 = base_ro;
-                1 = splat.splats_ro;
-                2 = bin_heads_ro;
-                3 = bin_data_ro;
-                4 = canvas_ro;
-                5 = splat.learn_backward;
-            },
-            learn_adam@i(i_learn_adam)(&ImmAdam { lr_scale }): {
-                1 = splat.splats_adam;
-                2 = splat.learn_gradients_ro;
-                3 = splat.adam_rw;
-            },
-        };
-
-        drop(pass);
-
-        self.bin_overflow_reader.try_initiate_read(&mut encoder, ());
-
-        if let Some(profiling) = &mut self.profiling {
-            profiling.begin_read(&mut encoder, iter_num);
-        }
-
-        encoder.finish()
-    }
-
-    pub fn run_render(&mut self) {
+    #[must_use]
+    pub fn run_render(&mut self) -> bool {
+        let mut buffer_changed = false;
         loop {
             let mut encoder = self.gpu.create_command_encoder(
                 &CommandEncoderDescriptor {
@@ -391,82 +236,18 @@ impl Learner {
                 break;
             }
 
-            self.grow_bin_data();
+            buffer_changed |= self.grow_bin_data();
         }
+        buffer_changed
     }
 
-    pub fn step_render(
-        &self,
-        encoder: &mut CommandEncoder,
+    #[must_use]
+    pub fn run_redistribute(
+        &mut self,
+        step: RedistributeStep,
         iter_num: u32,
-    ) {
-        let buffers_to_clear = [
-            &self.buffers.bin_counts,
-            &self.buffers.bin_bump,
-            &self.buffers.bin_cursor,
-        ];
-        for buffer in buffers_to_clear {
-            encoder.clear_buffer(buffer, 0, None);
-        }
-
-        let mut pass =
-            encoder.begin_compute_pass(&ComputePassDescriptor {
-                label: Some("step_render compute pass"),
-                timestamp_writes: None,
-            });
-
-        let bin_wg_num = UVec3::new(
-            self.info.tile_dims.element_product().div_ceil(WG_SIZE),
-            1,
-            1,
-        );
-
-        let splats_wg = self.splat_wg_num(1);
-
-        learn_write_ts!(pass, self, begin);
-        learn_dispatch! {
-            pass, self;
-            bin_count@n(splats_wg): {
-                0 = base_ro;
-                1 = splat.splats_ro;
-                2 = bin_count;
-            },
-            bin_alloc@n(bin_wg_num)(&ImmBinAlloc { iter_num }): {
-                2 = bin_alloc;
-                3 = bin_data_ro;
-            },
-            bin_fill@i(i_bin_fill): {
-                2 = bin_fill;
-                3 = bin_data_rw;
-            },
-            bin_sort@i(i_bin_sort): {
-                2 = bin_sort;
-                3 = bin_data_rw;
-            },
-            splats_cache_fill@i(i_splats_cache_fill): {
-                1 = splat.splats_cache_fill;
-            },
-            render@i(i_render): {
-                1 = splat.splats_ro;
-                2 = bin_heads_ro;
-                3 = bin_data_ro;
-                4 = canvas_rw;
-            },
-        };
-
-        drop(pass);
-    }
-
-    pub fn run_redistribute(&mut self, step: RedistributeStep) {
-        self.run_render();
-
-        let cell_count = self
-            .info
-            .canvas
-            .dims
-            .map(|it| it.div_ceil(step.cell_size))
-            .element_product() as u64;
-        self.ensure_sampling_cells(cell_count);
+    ) -> bool {
+        let buffer_changed = self.run_render();
 
         let mut encoder = self.gpu.device().create_command_encoder(
             &CommandEncoderDescriptor {
@@ -474,183 +255,20 @@ impl Learner {
             },
         );
 
-        self.step_redistribute(
-            &mut encoder,
-            step.cell_size,
-            step.move_count,
-            step.splat_size,
-            step.seed,
-        );
+        self.step_redistribute(&mut encoder, step, iter_num);
 
         self.gpu.submit([encoder.finish()]);
+
+        buffer_changed
     }
+}
 
-    pub fn step_redistribute(
-        &mut self,
-        encoder: &mut CommandEncoder,
-        cell_size: u32,
-        move_count: u32,
-        splat_size: f32,
-        seed: u32,
-    ) {
-        let grid_dims =
-            self.info.canvas.dims.map(|it| it.div_ceil(cell_size));
-
-        let imm_cells = ImmRedistributeCells {
-            grid_dims,
-            cell_size,
-            _pad: Default::default(),
-        };
-        let imm_select = ImmRedistributeSelect {
-            grid_dims,
-            move_count,
-            _pad: Default::default(),
-        };
-        let imm_move = ImmRedistributeMove {
-            grid_dims,
-            cell_size,
-            splat_size,
-            seed,
-            _pad: Default::default(),
-        };
-
-        let mut pass =
-            encoder.begin_compute_pass(&ComputePassDescriptor {
-                label: Some("step redistribute compute pass"),
-                timestamp_writes: None,
-            });
-
-        let splats_wg = self.splat_wg_num(WG_SIZE);
-        let cells_wg =
-            grid_dims.map(|it| it.div_ceil(WG_SIZE_2D)).extend(1);
-
-        learn_dispatch! {
-            pass, self;
-            redistribute_cells@n(cells_wg)(&imm_cells): {
-                0 = base_ro;
-                1 = canvas_ro;
-                2 = redistribute_cells;
-            },
-            redistribute_select@n(UVec3::ONE)(&imm_select): {
-                1 = redistribute_select;
-            },
-            redistribute_move@n(splats_wg)(&imm_move): {
-                1 = splat.splats_redistribute;
-                2 = redistribute_move;
-                3 = splat.adam_rw;
-            },
-        };
-
-        if self.splat_count >= 2 {
-            self.dispatch_redistribute_sort(&mut pass);
-        }
-
-        drop(pass);
-    }
-
-    fn dispatch_redistribute_sort(
-        &self,
-        pass: &mut wgpu::ComputePass<'_>,
-    ) {
-        pass.set_pipeline(&self.pipelines.redistribute_sort);
-        pass.set_bind_group(0, &self.bind_groups.base_ro, &[]);
-        pass.set_bind_group(
-            1,
-            &self.bind_groups.splat.splats_redistribute,
-            &[],
-        );
-        pass.set_bind_group(2, &self.bind_groups.splat.adam_rw, &[]);
-
-        let n = self.splat_count.next_power_of_two();
-        let sort_wg =
-            self.spread_workgroup_to_x_y((n / 2).div_ceil(WG_SIZE));
-
-        for stage_log2 in 1..=n.ilog2() {
-            let stage = 1u32 << stage_log2;
-            for step_log2 in (0..stage_log2).rev() {
-                let step = 1u32 << step_log2;
-                let imm = ImmRedistributeSort {
-                    stage,
-                    step,
-                    step_log2,
-                    step_mod_mask: step - 1,
-                };
-                pass.set_immediates(0, bytes_of(&imm));
-                pass.dispatch_workgroups(sort_wg.x, sort_wg.y, sort_wg.z);
-            }
-        }
-
-        learn_write_ts!(pass, self, redistribute_sort);
-    }
-
-    pub fn ensure_sampling_cells(&mut self, cell_count: u64) {
-        let current_cap = self.buffers.redistribute_sampling_cells.size()
-            / STRIDE_SAMPLING_CELL;
-        let mut cap = current_cap.max(1);
-
-        while cap < cell_count {
-            cap = cap.saturating_mul(2);
-        }
-
-        if cap == current_cap {
-            return;
-        }
-
-        self.buffers.realloc_sampling_cells(&self.gpu, cap);
-        self.bind_groups.recreate_sampling_cells(
-            &self.gpu,
-            &self.pipelines,
-            &self.buffers,
-        );
-    }
-
-    pub fn ensure_splat_capacity(&mut self, n: u32) {
-        let mut cap = self.splat_capacity.max(1);
-
-        while cap < n {
-            cap = cap.saturating_mul(2);
-        }
-
-        if cap == self.splat_capacity {
-            return;
-        }
-
-        self.buffers.realloc_splats(&self.gpu, u64::from(cap));
-        self.bind_groups.recreate_splats(
-            &self.gpu,
-            &self.pipelines,
-            &self.buffers,
-        );
-        self.splat_capacity = cap;
-    }
-
-    pub fn grow_bin_data(&mut self) {
-        let new_cap =
-            self.buffers.bin_data.size().div_ceil(u32::STRIDE) * 2;
-        self.buffers.realloc_bin_data(&self.gpu, new_cap);
-        self.bind_groups.recreate_bin_data(
-            &self.gpu,
-            &self.pipelines,
-            &self.buffers,
-        );
-        self.reset_overflow();
-    }
-
+/// render
+impl Learner {
     pub fn render(&mut self) -> ImageBuffer<Rgba<f32>, Vec<f32>> {
-        self.run_render();
+        let _ = self.run_render();
 
-        let mut img = self
-            .gpu
-            .buffer_reader::<(), ()>(self.buffers.pixels.clone())
-            .read_image_blocking(
-                &self.gpu,
-                self.info.canvas.dims,
-                self.info.canvas.stride,
-                true,
-            );
-        img.unpremultiply();
-
-        img
+        self.read_canvas(&self.buffers.pixels)
     }
 
     pub fn render_outlined(
@@ -671,7 +289,7 @@ impl Learner {
             view_formats: &[format],
         });
 
-        self.run_render();
+        let _ = self.run_render();
 
         let info_layout = self
             .gpu
@@ -738,21 +356,17 @@ impl Learner {
                 label: Some("render outlined"),
             });
 
-        encoder.copy_buffer_to_texture(
-            TexelCopyBufferInfo {
-                buffer: &self.buffers.pixels,
-                layout: TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(
-                        self.info.canvas.stride * Vec4::STRIDE as u32,
-                    ),
-                    rows_per_image: None,
-                },
+        encoder.copy_texture_to_texture(
+            TexelCopyTextureInfo {
+                texture: &self.buffers.pixels,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
             },
             TexelCopyTextureInfo {
                 texture: &texture,
                 mip_level: 0,
-                origin: Origin3d { x: 0, y: 0, z: 0 },
+                origin: Origin3d::ZERO,
                 aspect: TextureAspect::All,
             },
             self.info.canvas_extent3d(),
@@ -780,60 +394,78 @@ impl Learner {
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &info_bind_group, &[]);
         pass.set_bind_group(1, &splats_bind_group, &[]);
-        pass.draw(0..6, 0..self.splat_count);
+        pass.draw(0..6, 0..self.info.splats_count);
 
         drop(pass);
-
-        let readback = self.gpu.create_buffer(
-            "render outline readback",
-            (self.info.canvas.stride * self.info.canvas.dims.y) as u64
-                * Vec4::STRIDE,
-            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-        );
-        encoder.copy_texture_to_buffer(
-            TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: Origin3d { x: 0, y: 0, z: 0 },
-                aspect: TextureAspect::All,
-            },
-            TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(
-                        self.info.canvas.stride * Vec4::STRIDE as u32,
-                    ),
-                    rows_per_image: None,
-                },
-            },
-            self.info.canvas_extent3d(),
-        );
 
         self.gpu.submit([encoder.finish()]);
         self.gpu.poll_blocking();
 
-        let mut img = self
-            .gpu
-            .buffer_reader::<(), ()>(readback)
-            .read_image_blocking(
-                &self.gpu,
-                self.info.canvas.dims,
-                self.info.canvas.stride,
-                true,
-            );
+        self.read_canvas(&texture)
+    }
+
+    fn read_canvas(
+        &self,
+        texture: &Texture,
+    ) -> ImageBuffer<Rgba<f32>, Vec<f32>> {
+        let mut img = self.gpu.read_texture_blocking(
+            texture,
+            self.info.canvas.dims,
+            true,
+        );
         img.unpremultiply();
 
         img
     }
+}
+
+/// getter, read, setter, write
+impl Learner {
+    pub fn buffers(&self) -> &Buffers {
+        &self.buffers
+    }
+
+    pub fn set_background(&mut self, background: Vec4) {
+        self.info.canvas.background = background;
+        self.sync_info();
+    }
+
+    #[must_use]
+    pub fn set_splats(&mut self, splats: &[Splat]) -> bool {
+        self.write_splats(0, splats)
+    }
+
+    #[must_use]
+    pub fn extend_splats(&mut self, splats: &[Splat]) -> bool {
+        self.write_splats(self.info.splats_count, splats)
+    }
+
+    pub fn set_blur_map(
+        &mut self,
+        blur_map: &ImageBuffer<Luma<u16>, Vec<u16>>,
+    ) {
+        let dims = self.info.canvas.dims;
+        assert_eq!(
+            blur_map.dimensions(),
+            (dims.x, dims.y),
+            "blur map must match the canvas size",
+        );
+
+        self.gpu.texture_write_image(
+            blur_map,
+            &self.buffers.preprocess_blur_map,
+            true,
+        );
+        self.blur_map_changed = true;
+    }
 
     pub fn read_splats(&self) -> Box<[Splat]> {
         let mut out =
-            Vec::<Splat>::with_capacity(self.splat_count as usize);
+            Vec::<Splat>::with_capacity(self.info.splats_count as usize);
 
         let splats = self.buffers.splat.splats.clone();
         self.gpu.read_buffer(splats, |buffer| {
-            for i in 0..self.splat_count as usize {
+            for i in 0..self.info.splats_count as usize {
                 let base = i * gpu_types::Splat::STRIDE as usize;
                 let end = base + gpu_types::Splat::SIZE as usize;
                 let mut splat: gpu_types::Splat =
@@ -849,29 +481,467 @@ impl Learner {
 
     pub fn read_loss(&self) -> f32 {
         let mut total = 0.0;
+
         self.gpu
             .read_buffer(self.buffers.tile_loss.clone(), |buffer| {
                 total =
                     bytemuck::cast_slice::<u8, f32>(buffer).iter().sum();
             });
+
         total
     }
 
-    /// only correct of not weighted
     pub fn read_psnr(&self) -> f32 {
         self.read_loss().log10() * -10.
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Config {
-    pub lr: Lr,
+/// step
+impl Learner {
+    fn step(&mut self, iter_num: u32, lr_scale: f32) -> CommandBuffer {
+        let mut encoder = self.gpu.device().create_command_encoder(
+            &CommandEncoderDescriptor {
+                label: Some("step encoders;"),
+            },
+        );
+
+        self.step_render(&mut encoder, iter_num);
+
+        encoder.clear_buffers(&[&self.buffers.splat.gradients]);
+
+        let mut pass =
+            encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some("step compute pass"),
+                timestamp_writes: None,
+            });
+
+        learn_dispatch! {
+            pass, self, LearnTimestamps, learn_profiling;
+            learn_backward@i(i_learn_backward): {
+                0 = base_ro;
+                1 = splat.splats_ro;
+                2 = bin_heads_ro;
+                3 = bin_data_ro;
+                4 = canvas_ro;
+                5 = splat.learn_backward;
+            },
+            learn_adam@i(i_learn_adam)(&ImmAdam { lr_scale }): {
+                1 = splat.splats_adam;
+                2 = splat.learn_gradients_ro;
+                3 = splat.adam_rw;
+            },
+        };
+
+        drop(pass);
+
+        self.bin_overflow_reader.try_initiate_read(&mut encoder, ());
+        self.learn_profiling.begin_read(&mut encoder, iter_num);
+
+        encoder.finish()
+    }
+
+    fn step_preprocess_blur(&self, encoder: &mut CommandEncoder) {
+        let canvas_wg = self.info.canvas.dims.div_ceil(WG_SIZE_2D);
+
+        let mut pass =
+            encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some("preprocess blur compute pass"),
+                timestamp_writes: None,
+            });
+
+        pass.set_pipeline(&self.pipelines.preprocess_blur_h);
+        pass.set_bind_group(0, &self.bind_groups.preprocess_blur_ro, &[]);
+        pass.set_bind_group(1, &self.bind_groups.preprocess_blur_h, &[]);
+        pass.dispatch_workgroups(canvas_wg.x, canvas_wg.y, 1);
+
+        pass.set_pipeline(&self.pipelines.preprocess_blur_v);
+        pass.set_bind_group(0, &self.bind_groups.preprocess_blur_ro, &[]);
+        pass.set_bind_group(1, &self.bind_groups.preprocess_blur_v, &[]);
+        pass.dispatch_workgroups(canvas_wg.x, canvas_wg.y, 1);
+
+        drop(pass);
+
+        encoder.copy_texture_to_texture(
+            TexelCopyTextureInfo {
+                texture: &self.buffers.preprocess_blur_out,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            TexelCopyTextureInfo {
+                texture: &self.buffers.reference,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            self.info.canvas_extent3d(),
+        );
+    }
+
+    fn step_render(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        iter_num: u32,
+    ) {
+        if self.blur_map_changed {
+            self.step_preprocess_blur(encoder);
+            self.blur_map_changed = false;
+        }
+
+        encoder.clear_buffers(&[
+            &self.buffers.bin_counts,
+            &self.buffers.bin_bump,
+            &self.buffers.bin_cursor,
+        ]);
+
+        let mut pass =
+            encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some("step_render compute pass"),
+                timestamp_writes: None,
+            });
+
+        let bin_wg_num = UVec3::new(
+            self.info.tile_dims.element_product().div_ceil(WG_SIZE),
+            1,
+            1,
+        );
+
+        let splats_wg = self.splat_wg_num(1);
+
+        learn_write_ts!(
+            LearnTimestamps,
+            self.learn_profiling,
+            pass,
+            begin
+        );
+        learn_dispatch! {
+            pass, self, LearnTimestamps, learn_profiling;
+            bin_count@n(splats_wg): {
+                0 = base_ro;
+                1 = splat.splats_ro;
+                2 = bin_count;
+            },
+            bin_alloc@n(bin_wg_num)(&ImmBinAlloc { iter_num }): {
+                2 = bin_alloc;
+                3 = bin_data_ro;
+            },
+            bin_fill@i(i_bin_fill): {
+                2 = bin_fill;
+                3 = bin_data_rw;
+            },
+            bin_sort@i(i_bin_sort): {
+                2 = bin_sort;
+                3 = bin_data_rw;
+            },
+            splats_cache_fill@i(i_splats_cache_fill): {
+                1 = splat.splats_cache_fill;
+            },
+            render@i(i_render): {
+                1 = splat.splats_ro;
+                2 = bin_heads_ro;
+                3 = bin_data_ro;
+                4 = canvas_rw;
+            },
+            loss_agg@i(i_loss_agg): {
+                1 = canvas_ro;
+                2 = loss_agg_temp_out;
+            },
+        };
+
+        drop(pass);
+
+        encoder.copy_texture_to_texture(
+            TexelCopyTextureInfo {
+                texture: &self.buffers.loss_agg_temp_out,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            TexelCopyTextureInfo {
+                texture: &self.buffers.loss_agg,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            self.info.canvas_extent3d(),
+        );
+    }
+
+    fn step_redistribute(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        step: RedistributeStep,
+        iter_num: u32,
+    ) {
+        encoder.clear_buffers(&[&self.buffers.redistribute_chunk_base]);
+
+        let mut pass =
+            encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some("step redistribute compute pass"),
+                timestamp_writes: None,
+            });
+
+        learn_write_ts!(
+            RedistributeTimestamps,
+            self.redistribute_profiling,
+            pass,
+            begin
+        );
+
+        let dims = self.info.canvas.dims;
+
+        pass.set_pipeline(&self.pipelines.redistribute_build);
+        pass.set_bind_group(0, &self.bind_groups.redistribute.build, &[]);
+        pass.set_bind_group(1, &self.bind_groups.canvas_ro, &[]);
+        for level in 1..=redistribute::pyramid_levels_count(dims) {
+            let imm = ImmRedistributeBuild { level };
+            pass.set_immediates(0, bytes_of(&imm));
+            let wg = redistribute::pyramid_level_dims(dims, level)
+                .div_ceil(WG_SIZE_2D)
+                .extend(1);
+            pass.dispatch_workgroups(wg.x, wg.y, 1);
+        }
+        learn_write_ts!(
+            RedistributeTimestamps,
+            self.redistribute_profiling,
+            pass,
+            redistribute_build
+        );
+
+        let splats_wg = self.splat_wg_num(WG_SIZE);
+        let imm_move = ImmRedistributeMove { seed: step.seed };
+        learn_dispatch! {
+            pass, self, RedistributeTimestamps, redistribute_profiling;
+            redistribute_move@n(splats_wg)(&imm_move): {
+                0 = base_ro;
+                1 = splat.splats_redistribute;
+                2 = redistribute.r#move;
+                3 = splat.adam_rw;
+                4 = canvas_ro;
+            },
+            redistribute_partition_scan@n(UVec3::ONE): {
+                1 = redistribute.partition_scan;
+            },
+            redistribute_partition_scatter@n(splats_wg): {
+                1 = redistribute.partition_scatter;
+                2 = splat.splats_ro;
+                3 = splat.adam_ro;
+            },
+        };
+
+        drop(pass);
+
+        let size =
+            gpu_types::Splat::STRIDE * u64::from(self.info.splats_count);
+        let splat = &self.buffers.splat;
+        for (from, to) in [
+            (&splat.partition_out_splats, &splat.splats),
+            (&splat.partition_out_moment1, &splat.adam_moment1),
+            (&splat.partition_out_moment2, &splat.adam_moment2),
+        ] {
+            encoder.copy_buffer_to_buffer(from, 0, to, 0, size);
+        }
+
+        self.step_clear_loss_agg(encoder);
+
+        self.redistribute_profiling.begin_read(encoder, iter_num);
+    }
+
+    fn step_clear_loss_agg(&self, encoder: &mut CommandEncoder) {
+        let loss_agg_view =
+            self.buffers.loss_agg.create_view(&Default::default());
+        let _pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some("loss agg clear"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: &loss_agg_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Clear(Color::RED),
+                    store: Default::default(),
+                },
+            })],
+            ..Default::default()
+        });
+    }
+
+    fn spread_workgroup_to_x_y(&self, num: u32) -> UVec4 {
+        let limit = self
+            .gpu
+            .device()
+            .limits()
+            .max_compute_workgroups_per_dimension;
+        if num > limit {
+            let y = num.div_ceil(limit);
+            let x = num.div_ceil(y);
+            UVec4::new(x, y, 1, 0)
+        } else {
+            UVec4::new(num, 1, 1, 0)
+        }
+    }
+
+    fn splat_wg_num(&self, splats_per_wg: u32) -> UVec4 {
+        self.spread_workgroup_to_x_y(
+            self.info.splats_count.div_ceil(splats_per_wg).max(1),
+        )
+    }
+}
+
+/// buffers
+impl Learner {
+    fn sync_info(&self) {
+        self.gpu.write_buffer(
+            &self.buffers.info,
+            0,
+            bytes_of(&self.info),
+        );
+    }
+
+    fn reset_overflow(&self) {
+        let splats_wg = self.splat_wg_num(WG_SIZE);
+        let bin_fill_wg = self.splat_wg_num(1);
+        let bin_num = self.info.tile_dims.element_product();
+        let bin_sort_wg = self.spread_workgroup_to_x_y(bin_num);
+
+        let canvas_wg = self
+            .info
+            .canvas
+            .dims
+            .div_ceil(WG_SIZE_2D)
+            .extend(1)
+            .extend(0);
+        let backward_wg = self.info.tile_dims.extend(1).extend(0);
+
+        let bin_overflow = BinOverflow {
+            overflow: 0,
+            iter_num: 0,
+            _pad: Default::default(),
+            i_bin_fill: bin_fill_wg,
+            i_bin_sort: bin_sort_wg,
+            i_splats_cache_fill: splats_wg,
+            i_render: canvas_wg,
+            i_loss_agg: canvas_wg,
+            i_learn_backward: backward_wg,
+            i_learn_adam: splats_wg,
+        };
+
+        self.gpu.write_buffer(
+            &self.buffers.bin_overflow,
+            0,
+            bytes_of(&bin_overflow),
+        );
+    }
+
+    #[must_use]
+    fn ensure_splat_capacity(&mut self, n: u32) -> bool {
+        let mut cap = self.splat_capacity.max(1);
+
+        while cap < n {
+            cap = cap.saturating_mul(2);
+        }
+
+        if cap == self.splat_capacity {
+            return false;
+        }
+
+        self.buffers.realloc_splats(&self.gpu, u64::from(cap));
+        self.buffers.realloc_redistribute(&self.gpu, u64::from(cap));
+        self.bind_groups.recreate_splats(
+            &self.gpu,
+            &self.pipelines,
+            &self.buffers,
+        );
+        self.bind_groups.recreate_redistribute(
+            &self.gpu,
+            &self.pipelines,
+            &self.buffers,
+        );
+        self.splat_capacity = cap;
+
+        true
+    }
+
+    #[must_use]
+    fn write_splats(&mut self, offset: u32, splats: &[Splat]) -> bool {
+        assert!(offset <= self.info.splats_count);
+
+        let offset: u64 = offset.into();
+        let count: u64 = splats.len().try_into().unwrap();
+        let new_len: u32 = (offset + count).try_into().unwrap();
+        let buffer_changed = self.ensure_splat_capacity(new_len);
+
+        if !splats.is_empty() {
+            let stride = gpu_types::Splat::STRIDE;
+            let offset = offset * stride;
+            let size = count * stride;
+
+            let write_size = size.try_into().unwrap();
+            let splats_buffer = &self.buffers.splat.splats;
+            let mut write_view = self
+                .gpu
+                .write_buffer_with(splats_buffer, offset, write_size)
+                .unwrap();
+
+            for (idx, splat) in splats.iter().enumerate() {
+                let mut splat = gpu_types::Splat::from(splat);
+                splat.pos *= self.info.canvas.dimsf;
+                splat.size *= self.info.canvas.dimsf;
+
+                let base = idx * gpu_types::Splat::STRIDE as usize;
+                write_view
+                    .slice(base..base + gpu_types::Splat::SIZE as usize)
+                    .copy_from_slice(bytes_of(&splat));
+            }
+
+            let adam_buffers = [
+                &self.buffers.splat.adam_moment1,
+                &self.buffers.splat.adam_moment2,
+            ];
+            for buffer in adam_buffers {
+                self.gpu
+                    .write_buffer_with(buffer, offset, write_size)
+                    .unwrap()
+                    .slice(..)
+                    .fill(0);
+            }
+        }
+
+        self.info.splats_count = new_len;
+        self.sync_info();
+        self.reset_overflow();
+
+        buffer_changed
+    }
+
+    #[must_use]
+    fn grow_bin_data(&mut self) -> bool {
+        let new_cap =
+            self.buffers.bin_data.size().div_ceil(u32::STRIDE) * 2;
+        self.buffers.realloc_bin_data(&self.gpu, new_cap);
+        self.bind_groups.recreate_bin_data(
+            &self.gpu,
+            &self.pipelines,
+            &self.buffers,
+        );
+
+        self.reset_overflow();
+        true
+    }
+
+    fn clear_loss_agg(&self) {
+        let mut encoder =
+            self.gpu.create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("clear loss agg"),
+            });
+        self.step_clear_loss_agg(&mut encoder);
+        self.gpu.submit([encoder.finish()]);
+    }
 }
 
 #[macro_export]
 macro_rules! learn_dispatch {
     (
-        $pass:expr, $self:expr;
+        $pass:expr, $self:expr, $timestamps:path, $profiling:ident;
         $(
             $pipeline:ident$(@i($indirect_field:ident))?$(@n($workgroups:expr))?$(($imm:expr))?:
             { $($bg_idx:literal = $($bg_path:ident).+);* $(;)? }
@@ -898,18 +968,23 @@ macro_rules! learn_dispatch {
                     $workgroups.z
                 );
             )?
-            learn_write_ts!($pass, $self, $pipeline);
+            learn_write_ts!(
+                $timestamps,
+                $self.$profiling,
+                $pass,
+                $pipeline
+            );
         )*
     };
 }
 
 #[macro_export]
 macro_rules! learn_write_ts {
-    ($pass:expr, $self:expr, $name:ident) => {
-        if let Some(profiling) = &$self.profiling {
+    ($timestamps:path, $profiling:expr, $pass:expr, $name:ident) => {
+        if let Some(profiling) = &$profiling {
             $pass.write_timestamp(
                 &profiling.query_set,
-                (offset_of!(Timestamps, $name) as u64 / u64::STRIDE)
+                (offset_of!($timestamps, $name) as u64 / u64::STRIDE)
                     as u32,
             );
         }

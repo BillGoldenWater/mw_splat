@@ -2,17 +2,17 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use clap::Parser;
-use image::DynamicImage;
+use image::{ColorType, DynamicImage, ImageBuffer, Luma};
 use mw_splat::{
     gpu::GpuContext,
     init::init,
     ir::Ir,
-    learn::{Config, Learner, scheduler},
-    utils::{init_env, load_loss_weights, load_premultiplied},
+    learn::{Learner, scheduler},
+    utils::{init_env, load_premultiplied},
 };
 
 #[derive(Parser)]
@@ -21,9 +21,13 @@ struct Cli {
     #[arg(short = 'i', long)]
     input: PathBuf,
 
-    /// Optional per-pixel loss weight map (grayscale).
-    #[arg(short = 'w', long)]
-    weights: Option<PathBuf>,
+    /// Optional per-pixel blur kernel size map (grayscale).
+    #[arg(short = 'b', long)]
+    blur: Option<PathBuf>,
+
+    /// Kernel size that a full intensity pixel of an 8-bit blur map maps to.
+    #[arg(long, default_value_t = 255)]
+    blur_max: u16,
 
     /// Optional initial splats JSON to load instead of running init.
     #[arg(short = 'R', long)]
@@ -50,7 +54,7 @@ struct Cli {
     refine: u32,
 
     /// End learning-rate for the refinement phase.
-    #[arg(long, default_value_t = 0.1)]
+    #[arg(long, default_value_t = 0.01)]
     lr_refine_to: f32,
 
     /// Seed for intentionally random stuffs.
@@ -73,10 +77,11 @@ fn main() -> Result<()> {
         Some(path) => Ir::load_json(path)?,
         None => init(&input, cli.splats, cli.seed),
     };
-    let config = Config::default();
-    let mut learner = Learner::new(gpu, &input, config, &ir);
-    if let Some(weights) = &cli.weights {
-        learner.set_loss_weights(&load_loss_weights(weights)?);
+    let mut learner = Learner::new(gpu, &input, Default::default());
+    learner.set_background(ir.background);
+    let _ = learner.set_splats(&ir.splats);
+    if let Some(blur) = &cli.blur {
+        learner.set_blur_map(&load_blur_map(blur, cli.blur_max)?);
     }
     learner.run(scheduler::default(
         cli.iters,
@@ -93,7 +98,7 @@ fn main() -> Result<()> {
     if cli.refine != 0 {
         learner.run(scheduler::default(
             cli.refine,
-            cli.lr,
+            cli.lr * 0.5,
             Some(cli.lr_refine_to),
             None,
             cli.seed,
@@ -118,4 +123,35 @@ fn main() -> Result<()> {
         .save(cli.output.join("render_outlined.png"))?;
 
     Ok(())
+}
+
+fn load_blur_map(
+    path: &Path,
+    max_kernel_size: u16,
+) -> Result<ImageBuffer<Luma<u16>, Vec<u16>>> {
+    let image = image::open(path)
+        .with_context(|| format!("failed to load {}", path.display()))?;
+
+    let is_8_bit = matches!(
+        image.color(),
+        ColorType::L8
+            | ColorType::La8
+            | ColorType::Rgb8
+            | ColorType::Rgba8
+    );
+    if !is_8_bit {
+        return Ok(image.to_luma16());
+    }
+
+    let source = image.to_luma8();
+    Ok(ImageBuffer::from_fn(
+        source.width(),
+        source.height(),
+        |x, y| {
+            let value = u32::from(source.get_pixel(x, y).0[0]);
+            Luma([
+                ((value * u32::from(max_kernel_size) + 127) / 255) as u16
+            ])
+        },
+    ))
 }

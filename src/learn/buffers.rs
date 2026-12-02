@@ -2,20 +2,29 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use glam::Vec4;
-use wgpu::{Buffer, BufferUsages};
+use wgpu::{
+    Buffer, BufferUsages, Extent3d, Texture, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureUsages,
+};
 
 use crate::{
-    constants::GRAD_COPIES,
+    constants::{GRAD_COPIES, WG_SIZE},
     gpu::{GpuContext, GpuLayout},
-    learn::gpu_types::{
-        self, STRIDE_REDISTRIBUTE_STATE, STRIDE_SAMPLING_CELL, Splat,
+    learn::{
+        gpu_types::{self, Splat},
+        redistribute,
     },
 };
 
+#[derive(Clone)]
 pub struct Buffers {
     pub info: Buffer,
-    pub reference: Buffer,
+    pub reference: Texture,
+
+    pub preprocess_reference_original: Texture,
+    pub preprocess_blur_map: Texture,
+    pub preprocess_blur_h_out: Texture,
+    pub preprocess_blur_out: Texture,
 
     pub splat: SplatBuffers,
 
@@ -30,15 +39,16 @@ pub struct Buffers {
 
     pub bin_data: Buffer,
 
-    pub pixels: Buffer,
-    pub log_transmittance: Buffer,
-    pub loss_weights: Buffer,
+    pub pixels: Texture,
+    pub log_transmittance: Texture,
 
     pub tile_loss: Buffer,
+    pub loss_agg: Texture,
+    pub loss_agg_temp_out: Texture,
 
-    pub redistribute_sampling_cells: Buffer,
-    pub redistribute_state: Buffer,
-    pub redistribute_inverse_cdf: Buffer,
+    pub redistribute_min_pyramid: Buffer,
+    pub redistribute_splat_moved: Buffer,
+    pub redistribute_chunk_base: Buffer,
 }
 
 impl Buffers {
@@ -48,19 +58,61 @@ impl Buffers {
         splat_capacity: u64,
         bin_capacity: u64,
     ) -> Self {
-        let canvas_buffer_cap =
-            info.canvas.stride as u64 * info.canvas.dims.y as u64;
         let bin_count = info.tile_dims.element_product() as u64;
+        let canvas_dims = info.canvas.dims;
+
+        let canvas_extent = Extent3d {
+            width: info.canvas.dims.x,
+            height: info.canvas.dims.y,
+            depth_or_array_layers: 1,
+        };
+        let create_canvas_texture =
+            |label: &str, format: TextureFormat, usage: TextureUsages| {
+                gpu.create_texture(&TextureDescriptor {
+                    label: Some(label),
+                    size: canvas_extent,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                })
+            };
 
         let info = gpu.create_buffer(
             "info",
             gpu_types::Info::STRIDE,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         );
-        let reference = gpu.create_buffer(
+        let reference = create_canvas_texture(
             "reference",
-            Vec4::STRIDE * canvas_buffer_cap,
-            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            TextureFormat::Rgba32Float,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        );
+
+        let preprocess_reference_original = create_canvas_texture(
+            "preprocess_reference_original",
+            TextureFormat::Rgba32Float,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        );
+        let preprocess_blur_map = create_canvas_texture(
+            "preprocess_blur_map",
+            TextureFormat::R16Uint,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        );
+        let preprocess_blur_h_out = create_canvas_texture(
+            "preprocess_blur_h_out",
+            TextureFormat::Rgba32Float,
+            TextureUsages::STORAGE_BINDING
+                | TextureUsages::TEXTURE_BINDING,
+        );
+        let preprocess_blur_out = create_canvas_texture(
+            "preprocess_blur_out",
+            TextureFormat::Rgba32Float,
+            TextureUsages::STORAGE_BINDING
+                | TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_SRC,
         );
 
         let splat = Self::create_splat_buffers(gpu, splat_capacity);
@@ -96,20 +148,18 @@ impl Buffers {
 
         let bin_data = Self::create_bin_data(gpu, bin_capacity);
 
-        let pixels = gpu.create_buffer(
+        let pixels = create_canvas_texture(
             "pixels",
-            Vec4::STRIDE * canvas_buffer_cap,
-            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            TextureFormat::Rgba32Float,
+            TextureUsages::STORAGE_BINDING
+                | TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_SRC,
         );
-        let log_transmittance = gpu.create_buffer(
+        let log_transmittance = create_canvas_texture(
             "log_transmittance",
-            f32::STRIDE * canvas_buffer_cap,
-            BufferUsages::STORAGE,
-        );
-        let loss_weights = gpu.create_buffer(
-            "loss_weights",
-            f32::STRIDE * canvas_buffer_cap,
-            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            TextureFormat::R32Float,
+            TextureUsages::STORAGE_BINDING
+                | TextureUsages::TEXTURE_BINDING,
         );
 
         let tile_loss = gpu.create_buffer(
@@ -117,26 +167,43 @@ impl Buffers {
             f32::STRIDE * bin_count,
             BufferUsages::STORAGE | BufferUsages::COPY_SRC,
         );
+        let loss_agg = create_canvas_texture(
+            "loss_agg",
+            TextureFormat::Rgba32Float,
+            TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_DST,
+        );
+        let loss_agg_temp_out = create_canvas_texture(
+            "loss_agg_temp_out",
+            TextureFormat::Rgba32Float,
+            TextureUsages::STORAGE_BINDING | TextureUsages::COPY_SRC,
+        );
 
-        let redistribute_sampling_cells = gpu.create_buffer(
-            "sampling_cells",
-            STRIDE_SAMPLING_CELL,
+        let redistribute_min_pyramid = gpu.create_buffer(
+            "redistribute_min_pyramid",
+            redistribute::pyramid_buffer_size(canvas_dims),
             BufferUsages::STORAGE,
         );
-        let redistribute_state = gpu.create_buffer(
-            "redistribute_state",
-            STRIDE_REDISTRIBUTE_STATE,
+        let redistribute_splat_moved = gpu.create_buffer(
+            "redistribute_splat_moved",
+            u32::STRIDE * splat_capacity,
             BufferUsages::STORAGE,
         );
-        let redistribute_inverse_cdf = gpu.create_buffer(
-            "inverse_cdf",
-            u32::STRIDE * crate::constants::INVERSE_CDF_SIZE as u64,
-            BufferUsages::STORAGE,
+        let redistribute_chunk_base = gpu.create_buffer(
+            "redistribute_chunk_base",
+            u32::STRIDE
+                * Self::redistribute_chunk_slot_count(splat_capacity),
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
         );
 
         Self {
             info,
             reference,
+            preprocess_reference_original,
+            preprocess_blur_map,
+            preprocess_blur_h_out,
+            preprocess_blur_out,
             splat,
             bin_counts,
             bin_heads,
@@ -146,11 +213,12 @@ impl Buffers {
             bin_data,
             pixels,
             log_transmittance,
-            loss_weights,
             tile_loss,
-            redistribute_sampling_cells,
-            redistribute_state,
-            redistribute_inverse_cdf,
+            loss_agg,
+            loss_agg_temp_out,
+            redistribute_min_pyramid,
+            redistribute_splat_moved,
+            redistribute_chunk_base,
         }
     }
 
@@ -189,6 +257,21 @@ impl Buffers {
                 | BufferUsages::COPY_DST
                 | BufferUsages::COPY_SRC,
         );
+        let partition_out_splats = gpu.create_buffer(
+            "partition_out_splats",
+            Splat::STRIDE * capacity,
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+        );
+        let partition_out_moment1 = gpu.create_buffer(
+            "partition_out_moment1",
+            Splat::STRIDE * capacity,
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+        );
+        let partition_out_moment2 = gpu.create_buffer(
+            "partition_out_moment2",
+            Splat::STRIDE * capacity,
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+        );
 
         SplatBuffers {
             splats,
@@ -196,6 +279,9 @@ impl Buffers {
             gradients,
             adam_moment1,
             adam_moment2,
+            partition_out_splats,
+            partition_out_moment1,
+            partition_out_moment2,
         }
     }
 
@@ -272,20 +358,31 @@ impl Buffers {
         self.bin_data = Self::create_bin_data(gpu, new_capacity);
     }
 
-    pub fn realloc_sampling_cells(
+    pub fn realloc_redistribute(
         &mut self,
         gpu: &GpuContext,
         new_capacity: u64,
     ) {
-        tracing::debug!("realloc sampling cells to {new_capacity}");
-        self.redistribute_sampling_cells = gpu.create_buffer(
-            "sampling_cells",
-            STRIDE_SAMPLING_CELL * new_capacity,
+        tracing::debug!("realloc redistribute to {new_capacity}");
+        self.redistribute_splat_moved = gpu.create_buffer(
+            "redistribute_splat_moved",
+            u32::STRIDE * new_capacity,
             BufferUsages::STORAGE,
         );
+        self.redistribute_chunk_base = gpu.create_buffer(
+            "redistribute_chunk_base",
+            u32::STRIDE
+                * Self::redistribute_chunk_slot_count(new_capacity),
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        );
+    }
+
+    fn redistribute_chunk_slot_count(capacity: u64) -> u64 {
+        capacity.div_ceil(u64::from(WG_SIZE)) + 1
     }
 }
 
+#[derive(Clone)]
 pub struct SplatBuffers {
     pub splats: Buffer,
     pub splat_caches: Buffer,
@@ -295,4 +392,8 @@ pub struct SplatBuffers {
 
     pub adam_moment1: Buffer,
     pub adam_moment2: Buffer,
+
+    pub partition_out_splats: Buffer,
+    pub partition_out_moment1: Buffer,
+    pub partition_out_moment2: Buffer,
 }

@@ -25,15 +25,13 @@ where
 
 #[derive(Debug, Clone, Copy)]
 pub struct ScheduleStep {
+    pub progress: f32,
     pub lr_scale: f32,
     pub redistribute: Option<RedistributeStep>,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct RedistributeStep {
-    pub cell_size: u32,
-    pub move_count: u32,
-    pub splat_size: f32,
     pub seed: u32,
 }
 
@@ -41,67 +39,71 @@ pub fn default(
     iters: u32,
     lr_scale: f32,
     lr_anneal_to: Option<f32>,
-    redistribute: Option<u32>,
+    redistribute_every: Option<u32>,
     seed: u64,
 ) -> impl Scheduler {
-    fn hash_seed(base: u64, iter_num: u32) -> u32 {
-        let mut x = base
-            ^ u64::from(iter_num).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        (x ^ (x >> 31)) as u32
-    }
-
-    move |learner: &Learner, iter_num: u32| {
+    move |_learner: &Learner, iter_num: u32| {
         if iter_num >= iters {
             return None;
         }
 
+        let progress = iter_num as f32 / iters as f32;
         let lr_scale = match lr_anneal_to {
             Some(min) => {
-                let t = iter_num as f32 / iters as f32;
-                let c = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+                let c =
+                    0.5 * (1.0 + (std::f32::consts::PI * progress).cos());
                 lr_scale * (min + (1.0 - min) * c)
             }
             None => lr_scale,
         };
 
-        let redistribute = redistribute
+        let redistribute = redistribute_every
             .filter(|every| *every > 0)
             .filter(|every| {
                 iter_num > 0 && iter_num.is_multiple_of(*every)
             })
-            .map(|_| {
-                let progress = iter_num as f32 / iters as f32;
-                let canvas = learner.info.canvas.dims;
-                let splats = u64::from(learner.splat_count);
-
-                let spacing = (canvas.element_product() as f32
-                    / splats.max(1) as f32)
-                    .sqrt();
-
-                let cell_size = (spacing
-                    * 2f32.powf(1.0 - 3.0 * progress))
-                .max(1.0) as u32;
-                let cell_count = canvas
-                    .map(|it| it.div_ceil(cell_size))
-                    .element_product();
-
-                let quantile = 0.25 * 2f32.powf(-3.0 * progress);
-                let move_count =
-                    (quantile * cell_count as f32).max(1.0) as u32;
-
-                RedistributeStep {
-                    cell_size,
-                    move_count,
-                    splat_size: spacing * 0.9,
-                    seed: hash_seed(seed, iter_num),
-                }
+            .map(|_| RedistributeStep {
+                seed: hash_seed(seed, iter_num),
             });
 
         Some(ScheduleStep {
+            progress,
             lr_scale,
             redistribute,
         })
     }
+}
+
+pub fn redistribute(lr_scale: f32, seed: u64) -> impl Scheduler {
+    move |_learner: &Learner, iter_num: u32| {
+        if iter_num >= 2 {
+            return None;
+        }
+
+        if iter_num >= 1 {
+            return Some(ScheduleStep {
+                progress: 1.,
+                lr_scale,
+                redistribute: None,
+            });
+        };
+
+        let redistribute = Some(RedistributeStep {
+            seed: hash_seed(seed, iter_num),
+        });
+
+        Some(ScheduleStep {
+            progress: 0.,
+            lr_scale,
+            redistribute,
+        })
+    }
+}
+
+fn hash_seed(base: u64, iter_num: u32) -> u32 {
+    let mut x =
+        base ^ u64::from(iter_num).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (x ^ (x >> 31)) as u32
 }

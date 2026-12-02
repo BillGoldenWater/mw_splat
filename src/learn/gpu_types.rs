@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use std::{fmt::Write, time::Duration};
+
+use eframe::egui;
 use glam::{UVec2, UVec4, Vec2, Vec4};
 use wgpu::Extent3d;
 
@@ -20,7 +23,7 @@ pub struct Info {
     // offset 56, size 24, align 4
     pub lr: Lr,
     // offset 80, size 4, align 4
-    pub splats_length: u32,
+    pub splats_count: u32,
     // offset 84, size 12 (align 16)
     pub _pad: [u8; 12],
 }
@@ -33,11 +36,9 @@ pub struct Canvas {
     // offset  8, size 8, align 8
     pub dimsf: Vec2,
     // offset 16, size 4, align 4
-    pub stride: u32,
-    // offset 20, size 4, align 4
     pub ramp_cap: f32,
-    // offset 24
-    pub _pad: [u8; 8],
+    // offset 20, size 12
+    pub _pad: [u8; 12],
     // offset 32, size 16, align 16
     pub background: Vec4,
 }
@@ -65,14 +66,13 @@ pub struct Lr {
 
 impl Default for Lr {
     fn default() -> Self {
-        // for 2k iters, 50 redistribute
         Self {
-            position: 0.15,
-            size: 0.005,
-            rotation: 0.01,
-            color: 0.24,
-            alpha: 0.24,
-            scale: 0.03,
+            position: 1.0,
+            size: 0.05,
+            rotation: 0.02,
+            color: 0.01,
+            alpha: 0.01,
+            scale: 0.05,
         }
     }
 }
@@ -90,8 +90,8 @@ pub struct Splat {
     pub scale: Vec2,
     // offset 40, size 4, align 4
     pub rot: f32,
-    // offset 44, size 4, align 4
-    pub order: u32,
+    // offset 44
+    pub _pad: [u8; 4],
 }
 
 impl From<&ir::Splat> for Splat {
@@ -110,7 +110,7 @@ impl From<&ir::Splat> for Splat {
             color,
             scale,
             rot,
-            order: 0,
+            _pad: Default::default(),
         }
     }
 }
@@ -129,7 +129,7 @@ impl From<Splat> for ir::Splat {
             color,
             scale,
             rot,
-            order: _,
+            _pad: _,
         } = value;
 
         Self {
@@ -156,6 +156,7 @@ pub struct BinOverflow {
     pub i_bin_sort: UVec4,
     pub i_splats_cache_fill: UVec4,
     pub i_render: UVec4,
+    pub i_loss_agg: UVec4,
     pub i_learn_backward: UVec4,
     pub i_learn_adam: UVec4,
 }
@@ -173,117 +174,121 @@ pub struct ImmAdam {
 }
 
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-#[repr(C, align(8))]
-pub struct ImmRedistributeCells {
-    // offset 0, size 8, align 8
-    pub grid_dims: UVec2,
-    // offset 8, size 4, align 4
-    pub cell_size: u32,
-    // offset 12
-    pub _pad: [u8; 4],
-}
-
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-#[repr(C, align(8))]
-pub struct ImmRedistributeSelect {
-    // offset 0, size 8, align 8
-    pub grid_dims: UVec2,
-    // offset 8, size 4, align 4
-    pub move_count: u32,
-    // offset 12
-    pub _pad: [u8; 4],
-}
-
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-#[repr(C, align(8))]
-pub struct ImmRedistributeMove {
-    // offset 0, size 8, align 8
-    pub grid_dims: UVec2,
-    // offset 8, size 4, align 4
-    pub cell_size: u32,
-    // offset 12, size 4, align 4
-    pub splat_size: f32,
-    // offset 16, size 4, align 4
-    pub seed: u32,
-    // offset 20
-    pub _pad: [u8; 4],
+#[repr(C, align(4))]
+pub struct ImmRedistributeBuild {
+    pub level: u32,
 }
 
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C, align(4))]
-pub struct ImmRedistributeSort {
-    pub stage: u32,
-    pub step: u32,
-    pub step_log2: u32,
-    pub step_mod_mask: u32,
+pub struct ImmRedistributeMove {
+    pub seed: u32,
 }
 
 pub const STRIDE_SPLAT_CACHE: u64 = align_to(4 + 4 + 8 + 8, 8);
 pub const STRIDE_BIN_HEADER: u64 = align_to(4 + 4, 4);
 pub const STRIDE_GRADIENT: u64 = align_to(4 * 11, 4);
-pub const STRIDE_SAMPLING_CELL: u64 = align_to(4 + 4, 4);
-pub const STRIDE_REDISTRIBUTE_STATE: u64 = align_to(4 + 4 + 4, 4);
 
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-#[repr(C, align(8))]
-pub struct Timestamps {
-    pub begin: u64,
-    // end of the dispatch
-    pub bin_count: u64,
-    pub bin_alloc: u64,
-    pub bin_fill: u64,
-    pub bin_sort: u64,
-    pub splats_cache_fill: u64,
-    pub render: u64,
-    pub learn_backward: u64,
-    pub learn_adam: u64,
-    pub redistribute_cells: u64,
-    pub redistribute_select: u64,
-    pub redistribute_move: u64,
-    pub redistribute_sort: u64,
-}
+macro_rules! timestamps {
+    ($name:ident; $($field:ident),* $(,)?) => {
+        #[derive(
+            Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default,
+        )]
+        #[repr(C, align(8))]
+        pub struct $name {
+            pub begin: u64,
+            $(pub $field: u64),*
+        }
 
-impl Timestamps {
-    pub fn log(&self, gpu: &GpuContext, iter_num: u32) {
-        use std::{fmt::Write, time::Duration};
+        impl $name {
+            pub fn normalized(mut self, gpu: &GpuContext) -> Self {
+                let period = gpu.queue().get_timestamp_period();
 
-        let period = gpu.queue().get_timestamp_period();
+                $(
+                    self.$field =
+                        self.$field.saturating_sub(self.begin);
+                )*
+                self.begin = 0;
 
-        let mut out = String::with_capacity(300);
-        let mut prev = self.begin;
+                let mut prev = 0;
+                $(
+                    let cur = self.$field;
+                    self.$field = self.$field.saturating_sub(prev);
+                    prev = cur;
+                )*
+                let _ = prev;
 
-        macro_rules! write_fmt {
-            ($name:ident) => {{
-                let cur = self.$name;
-                let dur = cur - prev;
-                prev = cur;
-                let dur = Duration::from_secs_f32(
-                    dur as f32 * period / 1_000_000_000.,
+                $(
+                    self.$field =
+                        (self.$field as f32 * period) as u64;
+                )*
+
+                self
+            }
+
+            /// assume normalized
+            pub fn log(&self, iter_num: u32) {
+                let mut out = String::with_capacity(300);
+                let mut total = 0;
+
+                $(
+                    let dur = Duration::from_nanos(self.$field);
+                    let name = stringify!($field);
+                    write!(out, " {name}={dur:.2?}").unwrap();
+                    total += self.$field;
+                )*
+
+                let dur = Duration::from_nanos(total);
+                tracing::debug!(
+                    "{} durations({iter_num}={dur:.2?}):{out}",
+                    stringify!($name)
                 );
-                write!(out, " {}={dur:.2?}", stringify!($name)).unwrap();
-            }};
-        }
-        write_fmt!(bin_count);
-        write_fmt!(bin_alloc);
-        write_fmt!(bin_fill);
-        write_fmt!(bin_sort);
-        write_fmt!(splats_cache_fill);
-        write_fmt!(render);
-        write_fmt!(learn_backward);
-        write_fmt!(learn_adam);
-        if self.redistribute_cells > self.learn_adam {
-            write_fmt!(redistribute_cells);
-            write_fmt!(redistribute_select);
-            write_fmt!(redistribute_move);
-            write_fmt!(redistribute_sort);
-        }
-        let _ = prev;
+            }
 
-        let total = self.learn_adam - self.begin;
-        let dur = Duration::from_secs_f32(
-            total as f32 * period / 1_000_000_000.,
-        );
+            /// assume normalized
+            pub fn ui(&self, ui: &mut egui::Ui, grid: bool) {
+                let row =
+                    |ui: &mut egui::Ui, name: &str, value: String| {
+                        if grid {
+                            ui.label(name);
+                            ui.label(value);
+                            ui.end_row();
+                        } else {
+                            ui.label(format!("{name}={value}"));
+                        }
+                    };
 
-        tracing::debug!("durations({iter_num}={dur:.2?}):{out}");
-    }
+                let mut total = 0;
+                $(
+                    let dur = Duration::from_nanos(self.$field);
+                    row(ui, stringify!($field), format!("{dur:.2?}"));
+                    total += self.$field;
+                )*
+
+                let dur = Duration::from_nanos(total);
+                row(ui, "total", format!("{dur:.2?}"));
+            }
+        }
+    };
 }
+
+timestamps!(
+    LearnTimestamps;
+    bin_count,
+    bin_alloc,
+    bin_fill,
+    bin_sort,
+    splats_cache_fill,
+    render,
+    loss_agg,
+    learn_backward,
+    learn_adam,
+);
+
+timestamps!(
+    RedistributeTimestamps;
+    redistribute_build,
+    redistribute_move,
+    redistribute_partition_scan,
+    redistribute_partition_scatter,
+);

@@ -15,11 +15,12 @@ import package::libs::constants::{
 };
 import package::libs::kernel::sample_full;
 import package::libs::learn::{Gradient, GradientAtomic, grad_scales};
+import package::libs::loss::{loss, loss_grad};
 
 @group(0) @binding(0)
 var<storage, read> info: Info;
 @group(0) @binding(1)
-var<storage, read> reference: array<vec4f>;
+var reference: texture_2d<f32>;
 
 // engine space
 @group(1) @binding(0)
@@ -35,11 +36,9 @@ var<storage, read> bin_heads: array<BinHeader>;
 var<storage, read> bin_data: array<u32>;
 
 @group(4) @binding(0)
-var<storage, read> pixels: array<vec4f>;
+var pixels: texture_2d<f32>;
 @group(4) @binding(1)
-var<storage, read> log_transmittance: array<f32>;
-@group(4) @binding(2)
-var<storage, read> loss_weights: array<f32>;
+var log_transmittance: texture_2d<f32>;
 
 @group(5) @binding(0)
 var<storage, read_write> grads: array<GradientAtomic>;
@@ -74,7 +73,7 @@ fn backward(
     let tile_pos = w_id.xy;
     let block_pos = tile_pos * TILE_SIZE + l_id.xy * BWD_BLOCK_SIZE;
 
-    let loss_norm = 1.0 / (f32(info.canvas.dims.x * info.canvas.dims.y) * 6.0);
+    let pixel_norm = 1.0 / f32(info.canvas.dims.x * info.canvas.dims.y);
     var block_pixels: array<Px, BWD_BLOCK_LEN>;
     var block_loss = 0.;
     for(var block_idx = 0u; block_idx < BWD_BLOCK_LEN; block_idx += 1) {
@@ -90,20 +89,11 @@ fn backward(
         b.below = info.canvas.background;
         b.log_below = 0.;
 
-        let px_idx = px_pos.x + px_pos.y * info.canvas.stride;
-        let loss_weight = loss_weights[px_idx];
-        let actual = pixels[px_idx];
-        let expected = reference[px_idx];
-        let black_err = actual.rgb - expected.rgb;
-        let white_err = black_err + vec3f(expected.a - actual.a);
-        block_loss += (dot(black_err, black_err) + dot(white_err, white_err)) * loss_norm
-            * loss_weight;
-
-        b.pixel_grad = vec4f(
-                (black_err + white_err) * (2.0 * loss_norm * loss_weight),
-                -2.0 * loss_norm * loss_weight * (white_err.x + white_err.y + white_err.z),
-            );
-        b.log_total = log_transmittance[px_idx];
+        let actual = textureLoad(pixels, px_pos, 0);
+        let expected = textureLoad(reference, px_pos, 0);
+        block_loss += loss(actual, expected) * pixel_norm;
+        b.pixel_grad = loss_grad(actual, expected, pixel_norm);
+        b.log_total = textureLoad(log_transmittance, px_pos, 0).x;
     }
 
     workgroup_loss_buf[l_ii] = block_loss;
@@ -124,7 +114,7 @@ fn backward(
         return;
     }
 
-    let grad_base = info.splats_length * (tile_idx % GRAD_COPIES);
+    let grad_base = info.splats_count * (tile_idx % GRAD_COPIES);
     // NOTE: is uniform inside workgroup
     for(var bin_idx = head.base; bin_idx < head.base + head.len; bin_idx += 1u) {
         let splat_idx = bin_data[bin_idx];
@@ -151,15 +141,15 @@ fn backward(
                 let d_kernel = dot(d_color, splat.color);
                 block_grads.x += sample.d_pos.x * d_kernel;
                 block_grads.y += sample.d_pos.y * d_kernel;
-                block_grads.w += sample.d_size.x * d_kernel;
-                block_grads.h += sample.d_size.y * d_kernel;
+                block_grads.ext_x += sample.d_extent.x * d_kernel;
+                block_grads.ext_y += sample.d_extent.y * d_kernel;
                 block_grads.rot += sample.d_rot * d_kernel;
                 block_grads.r += d_color.r * sample.kernel;
                 block_grads.g += d_color.g * sample.kernel;
                 block_grads.b += d_color.b * sample.kernel;
                 block_grads.a += d_color.a * sample.kernel;
-                block_grads.scale_x += sample.d_scale.x * d_kernel;
-                block_grads.scale_y += sample.d_scale.y * d_kernel;
+                block_grads.ramp_x += sample.d_ramp_frac.x * d_kernel;
+                block_grads.ramp_y += sample.d_ramp_frac.y * d_kernel;
                 has_grad = true;
             }
             b.below = b.below * inv + splat.color * sample.kernel;
@@ -171,15 +161,15 @@ fn backward(
             let scales = grad_scales(splat, info.canvas.dims);
             atomicAdd(&grad.x, i32(round(block_grads.x * scales.lin.x)));
             atomicAdd(&grad.y, i32(round(block_grads.y * scales.lin.y)));
-            atomicAdd(&grad.w, i32(round(block_grads.w * scales.lin.x)));
-            atomicAdd(&grad.h, i32(round(block_grads.h * scales.lin.y)));
+            atomicAdd(&grad.ext_x, i32(round(block_grads.ext_x * scales.lin.x)));
+            atomicAdd(&grad.ext_y, i32(round(block_grads.ext_y * scales.lin.y)));
             atomicAdd(&grad.rot, i32(round(block_grads.rot * scales.quad)));
             atomicAdd(&grad.r, i32(round(block_grads.r * scales.quad)));
             atomicAdd(&grad.g, i32(round(block_grads.g * scales.quad)));
             atomicAdd(&grad.b, i32(round(block_grads.b * scales.quad)));
             atomicAdd(&grad.a, i32(round(block_grads.a * scales.quad)));
-            atomicAdd(&grad.scale_x, i32(round(block_grads.scale_x * scales.scale_norm.x)));
-            atomicAdd(&grad.scale_y, i32(round(block_grads.scale_y * scales.scale_norm.y)));
+            atomicAdd(&grad.ramp_x, i32(round(block_grads.ramp_x * scales.ramp_norm.x)));
+            atomicAdd(&grad.ramp_y, i32(round(block_grads.ramp_y * scales.ramp_norm.y)));
         }
     }
 }

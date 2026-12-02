@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::{
+    borrow::Cow,
     marker::PhantomData,
     num::NonZero,
     ops::Deref,
@@ -14,6 +15,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use bytemuck::Pod;
+use eframe::egui_wgpu::WgpuSetupExisting;
 use glam::UVec2;
 use image::{ImageBuffer, Pixel};
 use wesl::{CompileOptions, Compiler, resolver::VirtualResolver};
@@ -22,20 +24,23 @@ use wgpu::{
     BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
     BindingResource, BindingType, Buffer, BufferAddress,
     BufferBindingType, BufferDescriptor, BufferSize, BufferUsages,
-    CommandBuffer, CommandEncoder, CommandEncoderDescriptor,
-    ComputePipeline, ComputePipelineDescriptor, Device, DeviceDescriptor,
-    Features, Instance, InstanceDescriptor, MapMode,
+    ColorTargetState, CommandBuffer, CommandEncoder,
+    CommandEncoderDescriptor, ComputePipeline, ComputePipelineDescriptor,
+    Device, DeviceDescriptor, Extent3d, Features, FragmentState,
+    Instance, InstanceDescriptor, MapMode, Origin3d,
     PipelineCompilationOptions, PipelineLayout, PipelineLayoutDescriptor,
     PollType, QuerySet, QuerySetDescriptor, QueryType, Queue,
-    QueueWriteBufferView, ShaderModule, ShaderModuleDescriptor,
-    ShaderSource, ShaderStages, SubmissionIndex, Texture,
-    TextureDescriptor,
+    QueueWriteBufferView, RenderPipeline, RenderPipelineDescriptor,
+    Sampler, SamplerBindingType, ShaderModule, ShaderModuleDescriptor,
+    ShaderSource, ShaderStages, StorageTextureAccess, SubmissionIndex,
+    TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo,
+    Texture, TextureAspect, TextureDescriptor, TextureFormat,
+    TextureSampleType, TextureView, TextureViewDimension, VertexState,
 };
 
 use crate::{
     constants::{
-        GRAD_COPIES, GRAD_SCALE, INVERSE_CDF_SIZE, TILE_SIZE, WG_SIZE,
-        WG_SIZE_2D,
+        GRAD_COPIES, GRAD_SCALE, TILE_SIZE, WG_SIZE, WG_SIZE_2D,
     },
     utils::copy_with_stride,
 };
@@ -56,7 +61,11 @@ impl GpuContext {
     pub fn new() -> Result<Self> {
         let instance = wgpu::Instance::new(
             InstanceDescriptor {
-                backends: Backends::VULKAN | Backends::METAL,
+                backends: Backends::DX12
+                    | Backends::VULKAN
+                    | Backends::METAL
+                    | Backends::GL
+                    | Backends::BROWSER_WEBGPU,
                 flags: Default::default(),
                 memory_budget_thresholds: Default::default(),
                 backend_options: Default::default(),
@@ -76,8 +85,6 @@ impl GpuContext {
         .context("instance.request_adapter")?;
 
         let features = Features::IMMEDIATES
-            | Features::BUFFER_BINDING_ARRAY
-            | Features::STORAGE_RESOURCE_BINDING_ARRAY
             | (adapter.features() & Self::PROFILING_FEATURES);
 
         let (device, queue) = pollster::block_on(adapter.request_device(
@@ -114,6 +121,15 @@ impl GpuContext {
         self.device.features().contains(Self::PROFILING_FEATURES)
     }
 
+    pub fn to_wgpu_setup_existing(&self) -> WgpuSetupExisting {
+        WgpuSetupExisting {
+            instance: self.instance.clone(),
+            adapter: self.adapter.clone(),
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+        }
+    }
+
     pub fn create_buffer(
         &self,
         label: &str,
@@ -148,6 +164,20 @@ impl GpuContext {
     ) -> BindGroupBuilder<'a> {
         BindGroupBuilder {
             device: &self.device,
+            label,
+            layout,
+            entries: Vec::with_capacity(16),
+            binding: 0,
+        }
+    }
+
+    pub fn s_bindgroup<'a>(
+        device: &'a Device,
+        label: &'a str,
+        layout: &'a BindGroupLayout,
+    ) -> BindGroupBuilder<'a> {
+        BindGroupBuilder {
+            device,
             label,
             layout,
             entries: Vec::with_capacity(16),
@@ -215,37 +245,108 @@ impl GpuContext {
         reader.try_resolve_read_pod().unwrap().0
     }
 
-    pub fn buffer_write_image<P, S, C>(
+    pub fn texture_write_image<P, S, C>(
         &self,
         img: &ImageBuffer<P, C>,
-        buffer: &Buffer,
-        stride: usize,
+        texture: &Texture,
         rev_y: bool,
     ) where
         P: Pixel<Subpixel = S>,
         S: Pod + GpuLayout,
         C: Deref<Target = [S]>,
     {
-        let size = buffer.size().try_into().unwrap();
-        let mut write_view =
-            self.write_buffer_with(buffer, 0, size).unwrap();
-        let raw_src: &[u8] = bytemuck::cast_slice(img.as_raw());
+        let dims = UVec2::from(img.dimensions());
+        let row_bytes = dims.x as usize
+            * P::CHANNEL_COUNT as usize
+            * S::STRIDE as usize;
+        let src: &[u8] = bytemuck::cast_slice(img.as_raw());
 
-        let px_stride = P::CHANNEL_COUNT as usize * S::STRIDE as usize;
-        let dims = UVec2::from(img.dimensions()).as_usizevec2();
+        let data = if rev_y {
+            let mut flipped = Vec::with_capacity(src.len());
+            for row in src.chunks_exact(row_bytes).rev() {
+                flipped.extend_from_slice(row);
+            }
+            Cow::Owned(flipped)
+        } else {
+            Cow::Borrowed(src)
+        };
 
-        let width = dims.x * px_stride;
-        let tgt_stride = stride * px_stride;
-        copy_with_stride(
-            width,
-            dims.y,
-            width,
-            tgt_stride,
-            rev_y,
-            |src, tgt| {
-                write_view.slice(tgt).copy_from_slice(&raw_src[src]);
+        self.queue.write_texture(
+            TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            &data,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes as u32),
+                rows_per_image: Some(dims.y),
+            },
+            Extent3d {
+                width: dims.x,
+                height: dims.y,
+                depth_or_array_layers: 1,
             },
         );
+    }
+
+    pub fn read_texture_blocking<P, S, C>(
+        &self,
+        texture: &Texture,
+        dims: UVec2,
+        rev_y: bool,
+    ) -> ImageBuffer<P, C>
+    where
+        P: Pixel<Subpixel = S>,
+        S: Pod + GpuLayout + Default,
+        C: From<Vec<S>> + Deref<Target = [S]>,
+    {
+        let px_bytes = P::CHANNEL_COUNT as usize * S::STRIDE as usize;
+        let row_pitch = (dims.x as usize * px_bytes).next_multiple_of(
+            wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize,
+        );
+        let stride = (row_pitch / px_bytes) as u32;
+
+        let readback = self.create_buffer(
+            "texture readback",
+            (row_pitch * dims.y as usize) as u64,
+            BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        );
+
+        let mut encoder =
+            self.create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("read_texture_blocking"),
+            });
+
+        encoder.copy_texture_to_buffer(
+            TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_pitch as u32),
+                    rows_per_image: None,
+                },
+            },
+            Extent3d {
+                width: dims.x,
+                height: dims.y,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        self.submit([encoder.finish()]);
+        self.poll_blocking();
+
+        self.buffer_reader::<(), ()>(readback)
+            .read_image_blocking(self, dims, stride, rev_y)
     }
 
     pub fn poll_blocking(&self) {
@@ -257,6 +358,7 @@ impl GpuContext {
             pub fn create_texture(&self, desc: &TextureDescriptor<'_>) -> Texture;
             pub fn create_query_set(&self, desc: &QuerySetDescriptor<'_>) -> QuerySet;
             pub fn create_compute_pipeline(&self, desc: &ComputePipelineDescriptor<'_>) -> ComputePipeline;
+            pub fn create_render_pipeline(&self, desc: &RenderPipelineDescriptor<'_>) -> RenderPipeline;
             pub fn create_command_encoder(&self, desc: &CommandEncoderDescriptor<'_>) -> CommandEncoder;
         }
 
@@ -272,11 +374,24 @@ impl GpuContext {
                 &self,
                 command_buffers: I,
             ) -> SubmissionIndex;
+            pub fn on_submitted_work_done(&self, callback: impl FnOnce() + Send + 'static);
         }
     }
 
     pub fn shaders(&self) -> &Shaders {
         &self.shaders
+    }
+}
+
+pub trait CommandEncoderExt {
+    fn clear_buffers(&mut self, buffers: &[&Buffer]);
+}
+
+impl CommandEncoderExt for CommandEncoder {
+    fn clear_buffers(&mut self, buffers: &[&Buffer]) {
+        for buffer in buffers {
+            self.clear_buffer(buffer, 0, None);
+        }
     }
 }
 
@@ -330,6 +445,25 @@ impl<T: Pod + GpuLayout, U> Profiling<T, U> {
 
     pub fn try_read(&mut self) -> Option<(T, U)> {
         self.reader.try_resolve_read_pod()
+    }
+}
+
+pub trait ProfilingExt<T, U> {
+    fn begin_read(&mut self, encoder: &mut CommandEncoder, user_data: U);
+    fn try_read(&mut self) -> Option<(T, U)>;
+}
+
+impl<T: Pod + GpuLayout, U> ProfilingExt<T, U>
+    for Option<Profiling<T, U>>
+{
+    fn begin_read(&mut self, encoder: &mut CommandEncoder, user_data: U) {
+        if let Some(profiling) = self {
+            profiling.begin_read(encoder, user_data);
+        }
+    }
+
+    fn try_read(&mut self) -> Option<(T, U)> {
+        self.as_mut().and_then(|profiling| profiling.try_read())
     }
 }
 
@@ -400,6 +534,35 @@ impl<'ctx> BindGroupLayoutBuilder<'ctx> {
     ) -> Self {
         self.push_buffer(BufferBindingType::Storage { read_only }, count)
     }
+
+    pub fn push_texture_2d(self, sample_type: TextureSampleType) -> Self {
+        self.push(
+            BindingType::Texture {
+                sample_type,
+                view_dimension: TextureViewDimension::D2,
+                multisampled: false,
+            },
+            None,
+        )
+    }
+
+    pub fn push_sampler(
+        self,
+        sampler_binding_type: SamplerBindingType,
+    ) -> Self {
+        self.push(BindingType::Sampler(sampler_binding_type), None)
+    }
+
+    pub fn push_storage_texture_2d(self, format: TextureFormat) -> Self {
+        self.push(
+            BindingType::StorageTexture {
+                access: StorageTextureAccess::WriteOnly,
+                format,
+                view_dimension: TextureViewDimension::D2,
+            },
+            None,
+        )
+    }
 }
 
 pub struct BindGroupBuilder<'ctx> {
@@ -435,6 +598,17 @@ impl<'ctx> BindGroupBuilder<'ctx> {
 
     pub fn push_entry_buffer(self, buffer: &'ctx Buffer) -> Self {
         self.push_entry(buffer.as_entire_binding())
+    }
+
+    pub fn push_entry_texture_view(
+        self,
+        view: &'ctx TextureView,
+    ) -> Self {
+        self.push_entry(BindingResource::TextureView(view))
+    }
+
+    pub fn push_entry_sampler(self, sampler: &'ctx Sampler) -> Self {
+        self.push_entry(BindingResource::Sampler(sampler))
     }
 }
 
@@ -473,6 +647,38 @@ impl<'ctx> PipelineLayoutBuilder<'ctx> {
         })
     }
 
+    pub fn build_render_pipeline(
+        self,
+        shader: &ShaderModule,
+        targets: &[Option<ColorTargetState>],
+    ) -> RenderPipeline {
+        let label = self.label;
+        let device = self.device;
+        let layout = self.build();
+        device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&layout),
+            vertex: VertexState {
+                module: shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(FragmentState {
+                module: shader,
+                entry_point: Some("fs_main"),
+                compilation_options: PipelineCompilationOptions::default(
+                ),
+                targets,
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
     pub fn with_immediate_size(mut self, immediate_size: u32) -> Self {
         self.immediate_size = immediate_size;
         self
@@ -489,21 +695,30 @@ impl<'ctx> PipelineLayoutBuilder<'ctx> {
 
 #[derive(Clone)]
 pub struct Shaders {
+    pub preprocess_blur_h: ShaderModule,
+    pub preprocess_blur_v: ShaderModule,
     pub bin_count: ShaderModule,
     pub bin_alloc: ShaderModule,
     pub bin_fill: ShaderModule,
     pub bin_sort: ShaderModule,
     pub splats_cache_fill: ShaderModule,
     pub render: ShaderModule,
+    pub loss_agg: ShaderModule,
     pub learn_backward: ShaderModule,
     pub learn_adam: ShaderModule,
 
     pub render_outline: ShaderModule,
 
-    pub redistribute_cells: ShaderModule,
-    pub redistribute_select: ShaderModule,
+    pub redistribute_build: ShaderModule,
     pub redistribute_move: ShaderModule,
-    pub redistribute_sort: ShaderModule,
+    pub redistribute_partition_scan: ShaderModule,
+    pub redistribute_partition_scatter: ShaderModule,
+
+    pub ui_checkerboard: ShaderModule,
+    pub ui_render: ShaderModule,
+    pub ui_loss: ShaderModule,
+    pub ui_loss_agg: ShaderModule,
+    pub ui_reference: ShaderModule,
 }
 
 impl Shaders {
@@ -549,7 +764,6 @@ const WG_SIZE: u32 = {WG_SIZE}u;
 
 const TILE_SIZE: u32 = {TILE_SIZE}u;
 const GRAD_COPIES: u32 = {GRAD_COPIES}u;
-const INVERSE_CDF_SIZE: u32 = {INVERSE_CDF_SIZE}u;
 
 const GRAD_SCALE: f32 = {GRAD_SCALE:.1};
 "#
@@ -585,37 +799,54 @@ const GRAD_SCALE: f32 = {GRAD_SCALE:.1};
         }
 
         compile![
+            preprocess_blur_h,
+            preprocess_blur_v,
             bin_count,
             bin_alloc,
             bin_fill,
             bin_sort,
             splats_cache_fill,
             render,
+            loss_agg,
             learn_backward,
             learn_adam,
             render_outline,
-            redistribute_cells,
-            redistribute_select,
+            redistribute_build,
             redistribute_move,
-            redistribute_sort,
+            redistribute_partition_scan,
+            redistribute_partition_scatter,
+            ui_checkerboard,
+            ui_render,
+            ui_loss,
+            ui_loss_agg,
+            ui_reference,
         ];
 
         Self {
+            preprocess_blur_h,
+            preprocess_blur_v,
             bin_count,
             bin_alloc,
             bin_fill,
             bin_sort,
             splats_cache_fill,
             render,
+            loss_agg,
             learn_backward,
             learn_adam,
 
             render_outline,
 
-            redistribute_cells,
-            redistribute_select,
+            redistribute_build,
             redistribute_move,
-            redistribute_sort,
+            redistribute_partition_scan,
+            redistribute_partition_scatter,
+
+            ui_checkerboard,
+            ui_render,
+            ui_loss,
+            ui_loss_agg,
+            ui_reference,
         }
     }
 }
@@ -799,7 +1030,7 @@ impl<T, U> BufferReader<T, U> {
             let stride = stride as usize * ch;
             assert_eq!(view.len() / stride, height);
 
-            let width = width * 4;
+            let width = width * ch;
             copy_with_stride(
                 width,
                 height,

@@ -2,7 +2,11 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    io::{BufReader, BufWriter},
+    path::Path,
+};
 
 use anyhow::Context;
 use glam::{Vec2, Vec4};
@@ -36,6 +40,7 @@ impl Ir {
         let reader = fs::OpenOptions::new()
             .read(true)
             .open(path)
+            .map(BufReader::new)
             .context("open file")?;
         serde_json::from_reader(reader).context("serde_json::from_reader")
     }
@@ -49,6 +54,7 @@ impl Ir {
             .write(true)
             .truncate(true)
             .open(path)
+            .map(BufWriter::new)
             .context("open file")?;
         #[cfg(feature = "ir_pretty")]
         serde_json::to_writer_pretty(writer, self)

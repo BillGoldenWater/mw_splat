@@ -5,14 +5,14 @@
  */
 
 import package::libs::constants::EXTENDED_REACH;
-import package::libs::types::{Canvas, Splat, SplatCache, splat_rot, splat_rot_inv};
+import package::libs::types::{Canvas, Splat, SplatCache, splat_ramp_frac, splat_rot, splat_rot_inv};
 
 struct Sample {
     kernel: f32,
     affects: bool,
     d_pos: vec2f,
-    d_size: vec2f,
-    d_scale: vec2f,
+    d_extent: vec2f,
+    d_ramp_frac: vec2f,
     d_rot: f32,
 }
 
@@ -103,17 +103,16 @@ fn sample_full(splat: Splat, cache: SplatCache, px: vec2f, canvas: Canvas) -> Sa
     }
 
     let dk_dcore = -dk_doutward;
-    let dk_dramp = dk_doutward * (1.0 - excess / ramp_safe);
-    let raw_half = splat.size * 0.5;
-    let ramp_len = min(raw_half, vec2f(canvas.ramp_cap));
-    let size_limited = select(vec2f(0.0), vec2f(1.0), raw_half < vec2f(canvas.ramp_cap));
+    let dk_dramp = dk_doutward * (-excess / ramp_safe);
+    let ramp_frac = splat_ramp_frac(splat, canvas.ramp_cap);
+    let extent = splat.size * splat.scale;
 
     var out: Sample;
     out.kernel = select(0.0, profile(1.0 - ramp_s), in_rect);
     out.affects = in_rect || band;
     out.d_pos = -(transform * dk_duv);
     out.d_rot = dot(dk_duv, vec2f(uv.y, -uv.x));
-    out.d_size = 0.5 * splat.scale * (dk_dcore + dk_dramp * size_limited);
-    out.d_scale = dk_dcore * raw_half + dk_dramp * ramp_len;
+    out.d_extent = 0.5 * (dk_dcore * (1.0 - ramp_frac) + dk_dramp * ramp_frac);
+    out.d_ramp_frac = 0.5 * extent * (dk_dramp - dk_dcore);
     return out;
 }

@@ -10,13 +10,12 @@ use image::{ImageBuffer, Rgba};
 use mw_splat::{
     gpu::GpuContext,
     init::init,
-    learn::{Config, Learner, Lr, scheduler},
+    learn::{Learner, Lr, scheduler},
     utils::{init_env, load_premultiplied},
 };
 
-const NAMES: [&str; 6] = [
-    "position", "size", "rotation", "color", "alpha", "scale",
-];
+const NAMES: [&str; 6] =
+    ["position", "size", "rotation", "color", "alpha", "scale"];
 const N_PARAMS: usize = NAMES.len();
 const REFINE_TO: f32 = 0.1;
 
@@ -95,7 +94,8 @@ fn main() -> Result<()> {
         min_gain: cli.min_gain,
     };
 
-    let skip: Vec<&str> = cli.skip.split(',').filter(|s| !s.is_empty()).collect();
+    let skip: Vec<&str> =
+        cli.skip.split(',').filter(|s| !s.is_empty()).collect();
     let search: Vec<usize> = (0..N_PARAMS)
         .filter(|i| !skip.contains(&NAMES[*i]))
         .collect();
@@ -171,14 +171,19 @@ fn main() -> Result<()> {
                 improved = true;
             }
         }
-        tracing::info!("pass {pass} (step {step}) loss {best:.6e} {theta:?}");
+        tracing::info!(
+            "pass {pass} (step {step}) loss {best:.6e} {theta:?}"
+        );
         if !improved && pass > 0 {
             break;
         }
     }
 
     let lr = theta_to_lr(theta);
-    tracing::info!("best loss {best:.6e}, PSNR {:.2} dB", best.log10() * -10.);
+    tracing::info!(
+        "best loss {best:.6e}, PSNR {:.2} dB",
+        best.log10() * -10.
+    );
     tracing::info!("{lr:#?}");
     Ok(())
 }
@@ -208,7 +213,6 @@ impl Eval<'_> {
         }
 
         let lr = theta_to_lr(theta);
-        let config = Config { lr };
         let mut sum = 0.0f32;
         let mut count = 0usize;
         for (image, &n) in self.images.iter().zip(self.splats) {
@@ -216,7 +220,9 @@ impl Eval<'_> {
                 let seed = run as u64;
                 let ir = init(image, n, seed);
                 let mut learner =
-                    Learner::new(self.gpu.clone(), image, config, &ir);
+                    Learner::new(self.gpu.clone(), image, lr);
+                learner.set_background(ir.background);
+                let _ = learner.set_splats(&ir.splats);
                 learner.run(scheduler::default(
                     self.iters,
                     1.0,

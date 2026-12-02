@@ -12,6 +12,10 @@ use crate::{
 pub struct BindGroups {
     pub base_ro: BindGroup,
 
+    pub preprocess_blur_ro: BindGroup,
+    pub preprocess_blur_h: BindGroup,
+    pub preprocess_blur_v: BindGroup,
+
     pub splat: SplatBindGroups,
 
     pub bin_count: BindGroup,
@@ -27,9 +31,9 @@ pub struct BindGroups {
     pub canvas_ro: BindGroup,
     pub canvas_rw: BindGroup,
 
-    pub redistribute_cells: BindGroup,
-    pub redistribute_select: BindGroup,
-    pub redistribute_move: BindGroup,
+    pub loss_agg_temp_out: BindGroup,
+
+    pub redistribute: RedistributeBindGroups,
 }
 
 impl BindGroups {
@@ -38,10 +42,47 @@ impl BindGroups {
         pipelines: &Pipelines,
         buffers: &Buffers,
     ) -> Self {
+        let reference_view =
+            buffers.reference.create_view(&Default::default());
         let base_ro = gpu
             .bindgroup("base_ro", &pipelines.layout_base_ro)
             .push_entry_buffer(&buffers.info)
-            .push_entry_buffer(&buffers.reference)
+            .push_entry_texture_view(&reference_view)
+            .build();
+
+        let reference_original_view = buffers
+            .preprocess_reference_original
+            .create_view(&Default::default());
+        let blur_map_view =
+            buffers.preprocess_blur_map.create_view(&Default::default());
+        let blur_h_out_view = buffers
+            .preprocess_blur_h_out
+            .create_view(&Default::default());
+        let blur_out_view =
+            buffers.preprocess_blur_out.create_view(&Default::default());
+
+        let preprocess_blur_ro = gpu
+            .bindgroup(
+                "preprocess_blur_ro",
+                &pipelines.layout_preprocess_blur_ro,
+            )
+            .push_entry_texture_view(&reference_original_view)
+            .push_entry_texture_view(&blur_map_view)
+            .build();
+        let preprocess_blur_h = gpu
+            .bindgroup(
+                "preprocess_blur_h",
+                &pipelines.layout_preprocess_blur_h,
+            )
+            .push_entry_texture_view(&blur_h_out_view)
+            .build();
+        let preprocess_blur_v = gpu
+            .bindgroup(
+                "preprocess_blur_v",
+                &pipelines.layout_preprocess_blur_v,
+            )
+            .push_entry_texture_view(&blur_h_out_view)
+            .push_entry_texture_view(&blur_out_view)
             .build();
 
         let splat =
@@ -76,23 +117,41 @@ impl BindGroups {
         let (bin_data_ro, bin_data_rw) =
             Self::create_bin_data(gpu, pipelines, buffers);
 
+        let pixels_view = buffers.pixels.create_view(&Default::default());
+        let log_transmittance_view =
+            buffers.log_transmittance.create_view(&Default::default());
+        let loss_agg_view =
+            buffers.loss_agg.create_view(&Default::default());
         let canvas_ro = gpu
             .bindgroup("canvas_ro", &pipelines.layout_canvas_ro)
-            .push_entry_buffer(&buffers.pixels)
-            .push_entry_buffer(&buffers.log_transmittance)
-            .push_entry_buffer(&buffers.loss_weights)
+            .push_entry_texture_view(&pixels_view)
+            .push_entry_texture_view(&log_transmittance_view)
+            .push_entry_texture_view(&loss_agg_view)
             .build();
         let canvas_rw = gpu
             .bindgroup("canvas_rw", &pipelines.layout_canvas_rw)
-            .push_entry_buffer(&buffers.pixels)
-            .push_entry_buffer(&buffers.log_transmittance)
+            .push_entry_texture_view(&pixels_view)
+            .push_entry_texture_view(&log_transmittance_view)
             .build();
 
-        let (redistribute_cells, redistribute_select, redistribute_move) =
-            Self::create_sampling_cells(gpu, pipelines, buffers);
+        let loss_agg_temp_out_view =
+            buffers.loss_agg_temp_out.create_view(&Default::default());
+        let loss_agg_temp_out = gpu
+            .bindgroup(
+                "loss_agg_temp_out",
+                &pipelines.layout_loss_agg_temp_out,
+            )
+            .push_entry_texture_view(&loss_agg_temp_out_view)
+            .build();
+
+        let redistribute =
+            Self::create_redistribute(gpu, pipelines, buffers);
 
         Self {
             base_ro,
+            preprocess_blur_ro,
+            preprocess_blur_h,
+            preprocess_blur_v,
             splat,
             bin_count,
             bin_alloc,
@@ -103,9 +162,8 @@ impl BindGroups {
             bin_data_rw,
             canvas_ro,
             canvas_rw,
-            redistribute_cells,
-            redistribute_select,
-            redistribute_move,
+            loss_agg_temp_out,
+            redistribute,
         }
     }
 
@@ -150,6 +208,11 @@ impl BindGroups {
             )
             .push_entry_buffer(&buffers.splat.gradients)
             .build();
+        let adam_ro = gpu
+            .bindgroup("adam_ro", &pipelines.layout_adam_ro)
+            .push_entry_buffer(&buffers.splat.adam_moment1)
+            .push_entry_buffer(&buffers.splat.adam_moment2)
+            .build();
         let adam_rw = gpu
             .bindgroup("adam_rw", &pipelines.layout_adam_rw)
             .push_entry_buffer(&buffers.splat.adam_moment1)
@@ -163,6 +226,7 @@ impl BindGroups {
             splats_cache_fill,
             learn_backward,
             learn_gradients_ro,
+            adam_ro,
             adam_rw,
         }
     }
@@ -205,51 +269,70 @@ impl BindGroups {
         self.bin_data_rw = bin_data_rw;
     }
 
-    pub fn create_sampling_cells(
+    pub fn create_redistribute(
         gpu: &GpuContext,
         pipelines: &Pipelines,
         buffers: &Buffers,
-    ) -> (BindGroup, BindGroup, BindGroup) {
-        let redistribute_cells = gpu
+    ) -> RedistributeBindGroups {
+        let build = gpu
             .bindgroup(
-                "redistribute_cells",
-                &pipelines.layout_redistribute_cells,
+                "redistribute_build",
+                &pipelines.layout_redistribute_build,
             )
-            .push_entry_buffer(&buffers.redistribute_sampling_cells)
+            .push_entry_buffer(&buffers.redistribute_min_pyramid)
             .build();
-        let redistribute_select = gpu
-            .bindgroup(
-                "redistribute_select",
-                &pipelines.layout_redistribute_select,
-            )
-            .push_entry_buffer(&buffers.redistribute_sampling_cells)
-            .push_entry_buffer(&buffers.redistribute_state)
-            .push_entry_buffer(&buffers.redistribute_inverse_cdf)
-            .build();
-        let redistribute_move = gpu
+        let r#move = gpu
             .bindgroup(
                 "redistribute_move",
                 &pipelines.layout_redistribute_move,
             )
-            .push_entry_buffer(&buffers.redistribute_sampling_cells)
-            .push_entry_buffer(&buffers.redistribute_state)
-            .push_entry_buffer(&buffers.redistribute_inverse_cdf)
+            .push_entry_buffer(&buffers.redistribute_min_pyramid)
+            .push_entry_buffer(&buffers.redistribute_splat_moved)
+            .push_entry_buffer(&buffers.redistribute_chunk_base)
             .build();
-        (redistribute_cells, redistribute_select, redistribute_move)
+        let partition_scan = gpu
+            .bindgroup(
+                "redistribute_partition_scan",
+                &pipelines.layout_redistribute_partition_scan,
+            )
+            .push_entry_buffer(&buffers.redistribute_chunk_base)
+            .build();
+        let partition_scatter = gpu
+            .bindgroup(
+                "redistribute_partition_scatter",
+                &pipelines.layout_redistribute_partition_scatter,
+            )
+            .push_entry_buffer(&buffers.redistribute_splat_moved)
+            .push_entry_buffer(&buffers.redistribute_chunk_base)
+            .push_entry_buffer(&buffers.splat.partition_out_splats)
+            .push_entry_buffer(&buffers.splat.partition_out_moment1)
+            .push_entry_buffer(&buffers.splat.partition_out_moment2)
+            .build();
+
+        RedistributeBindGroups {
+            build,
+            r#move,
+            partition_scan,
+            partition_scatter,
+        }
     }
 
-    pub fn recreate_sampling_cells(
+    pub fn recreate_redistribute(
         &mut self,
         gpu: &GpuContext,
         pipelines: &Pipelines,
         buffers: &Buffers,
     ) {
-        let (redistribute_cells, redistribute_select, redistribute_move) =
-            Self::create_sampling_cells(gpu, pipelines, buffers);
-        self.redistribute_cells = redistribute_cells;
-        self.redistribute_select = redistribute_select;
-        self.redistribute_move = redistribute_move;
+        self.redistribute =
+            Self::create_redistribute(gpu, pipelines, buffers);
     }
+}
+
+pub struct RedistributeBindGroups {
+    pub build: BindGroup,
+    pub r#move: BindGroup,
+    pub partition_scan: BindGroup,
+    pub partition_scatter: BindGroup,
 }
 
 pub struct SplatBindGroups {
@@ -261,5 +344,6 @@ pub struct SplatBindGroups {
     pub learn_backward: BindGroup,
     pub learn_gradients_ro: BindGroup,
 
+    pub adam_ro: BindGroup,
     pub adam_rw: BindGroup,
 }

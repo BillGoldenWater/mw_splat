@@ -8,13 +8,12 @@ struct Info {
     canvas: Canvas,
     tile_dims: vec2u,
     lr: Lr,
-    splats_length: u32,
+    splats_count: u32,
 }
 
 struct Canvas {
     dims: vec2u,
     dimsf: vec2f,
-    stride: u32,
     ramp_cap: f32,
     background: vec4f,
 }
@@ -34,7 +33,14 @@ struct Splat {
     color: vec4f,
     scale: vec2f,
     rot: f32,
-    order: u32,
+}
+
+struct SplatRaw {
+    pos: vec2f,
+    extent: vec2f,
+    color: vec4f,
+    ramp: vec2f,
+    rot: f32,
 }
 
 struct SplatCache {
@@ -56,6 +62,11 @@ fn splat_rot_inv(cache: SplatCache) -> mat2x2f {
             cache.cos, -cache.sin,
             cache.sin, cache.cos,
         );
+}
+
+fn splat_ramp_frac(splat: Splat, ramp_cap: f32) -> vec2f {
+    let raw_half = splat.size * 0.5;
+    return min(raw_half, vec2f(ramp_cap)) / raw_half;
 }
 
 struct BinHeader {
